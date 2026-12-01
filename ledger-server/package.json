@@ -1,0 +1,1 @@
+{"name":"suiji-server","version":"3.0.0","private":true,"type":"module","engines":{"node":">=24"},"scripts":{"start":"node server.mjs","test":"node --test core.test.mjs api.test.mjs","create-user":"node admin.mjs create-user","reset-password":"node admin.mjs reset-password"}}

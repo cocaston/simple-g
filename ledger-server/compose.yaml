@@ -1,0 +1,28 @@
+name: suiji
+services:
+  ledger:
+    build: .
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:4180:4180"
+    environment:
+      APP_ORIGIN: ${APP_ORIGIN:-http://localhost:4180}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+      LEDGER_HISTORY_DAYS: ${LEDGER_HISTORY_DAYS:-30}
+      DB_PATH: /app/data/suiji.sqlite
+    volumes:
+      - ledger-data:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    mem_limit: 512m
+    pids_limit: 100
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  ledger-data:

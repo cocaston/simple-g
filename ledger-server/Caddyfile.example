@@ -1,0 +1,5 @@
+# 将 ledger.example.com 改为真实域名，DNS 指向服务器。
+# Caddy 在宿主机运行时使用此配置，自动申请 HTTPS 证书。
+ledger.example.com {
+    reverse_proxy 127.0.0.1:4180
+}

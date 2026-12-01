@@ -1,0 +1,8 @@
+work
+data
+.git
+.env
+node_modules
+upgrade-client.mjs
+finalize-client.mjs
+*.zip

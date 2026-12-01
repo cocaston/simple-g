@@ -1,0 +1,99 @@
+随记统一 API v1
+
+业务前缀：/api/v1
+网页端、小程序、手机原生 App 共用账号、账目、分类、统计、同步和备份接口。
+程序包版本 3.0.0，API 版本 v1，备份文件格式 version=1。这三个版本分别表示程序、接口和备份格式。
+可浏览的接口文档：部署地址/docs.html
+OpenAPI 3.1 规范：部署地址/openapi.json
+
+一、认证
+POST /auth/login
+  小程序或手机请求：{"username":"你的用户名","password":"你的密码","mode":"token","device":"微信小程序"}
+  返回 userId、username、sessionId、accessToken、refreshToken、expiresAt、refreshExpiresAt。
+  expiresAt 与 refreshExpiresAt 为毫秒 Unix 时间戳。
+  业务请求：Authorization: Bearer <accessToken>
+  密码失败按来源 IP 及来源 IP 与用户名的组合计数。触发限流时返回 429。密码校验队列已满或等待超过 4 秒时返回 503 LOGIN_BUSY。客户端按响应头 Retry-After 的秒数提示用户重试。
+POST /auth/refresh
+  请求：{"mode":"token","refreshToken":"当前刷新凭证"}
+  每次刷新后替换保存两个新 Token。accessToken 最长 15 分钟，refreshToken 绝对有效期 30 天；刷新不延长绝对期限。
+  每个设备的刷新请求须串行。旧刷新 Token 复用会撤销该设备会话。
+GET /auth/me：读取当前账号和会话。
+POST /auth/logout，body={}：退出当前设备；body={"allSessions":true} 退出全部设备。
+POST /auth/password：currentPassword、newPassword；修改成功后全部设备会话失效。
+GET /auth/sessions：列出当前账号的设备会话；DELETE /auth/sessions/{id} 撤销某台设备。
+
+网页使用同一个登录接口的 mode=cookie。Token 仅写入 HttpOnly Cookie，不暴露给网页 JavaScript。网页写操作发送 X-CSRF-Token；刷新发送 X-Suiji-Refresh: 1 并校验 Origin。
+Bearer 客户端不需要伪造浏览器 Origin，也不需要 CSRF Header。请求若带有 Origin，必须在服务端允许列表中。
+依赖本地账户状态的请求可附上 X-Suiji-User，值为缓存所属的 userId。实际账号不同时返回 409 ACCOUNT_CHANGED；认证响应的同名头可用于确认返回数据的所属账号。
+同一账号最多 10 个有效设备会话。账号密码只由服务器管理员初始化；没有默认账号、公开注册或硬编码 Token。
+
+二、账目字段
+  id：客户端生成并持久化的稳定编号，1–100 位字母、数字、下划线、点、冒号或连字符。
+  date：YYYY-MM-DD，自然日期，不自动做时区换算。
+  kind：expense（支出）、income（收入）、refund（退款）、transfer（内部转账）。
+  cents：人民币“分”，正整数。例如 6.50 元发送 650。
+  category：分类 id；transfer 时为空，其他类型须匹配分类类型。
+  note：备注，最多 500 字。
+  source、externalId：选填，用于记录导入来源和外部单号。
+  version：服务端返回的逐条版本，首次为 1。修改、删除、恢复时必须提供最新版本。
+  createdAt、updatedAt：服务端生成的 UTC ISO 时间；deleted 表示同步删除标记。
+
+三、逐笔增删改查
+GET /transactions?start=2026-12-01&end=2026-12-31&kind=expense&category=food&q=午饭&page=1&limit=50
+  page 从 1 开始，limit 最大 200；q 当前搜索备注。返回 items、total、page、limit、hasMore。
+POST /transactions：body 包含 id、date、kind、cents、category、note 等。
+GET /transactions/{id}：返回 data。
+PATCH /transactions/{id}：body 包含 version 和待修改字段。
+DELETE /transactions/{id}：body={"version":当前版本}，软删除。
+POST /transactions/{id}/restore：body={"version":删除后的版本}，恢复记录，可同时指定待修正字段。
+
+所有账目、分类、批量与备份恢复的写请求，都需要：
+  Idempotency-Key: 为本次逻辑操作生成的唯一编号（8–100 位）
+超时或网络中断重试时，使用原 id、原 Key、相同内容与相同路径。服务器至少保存 7 天的幂等结果；同一 Key 用于不同内容返回 409。稳定记录 id 还会防止幂等记录过期后的重复创建。
+退款冲减对应分类支出；内部转账不计入收入、支出或结余。
+
+四、分类与批量操作
+GET /categories；POST /categories；GET/PATCH/DELETE /categories/{id}；POST /categories/{id}/restore。
+分类字段：id、name、type（expense 或 income）。名称可用“餐饮 / 正餐”表达细分类。
+分类的收支 type 创建后不能修改。已使用的分类删除时须提供同类型 replacementId；服务器原子迁移关联账目，递增账目版本并产生同步事件。
+POST /batch，body：
+  {"operations":[{"entity":"transaction","action":"create","id":"你的稳定编号","data":{"date":"2026-12-01","kind":"expense","cents":650,"category":"snack","note":"零食"}}]}
+entity 为 category 或 transaction；action 为 create、update、delete、restore。
+update、delete、restore 提供 id 和 version；create、update、restore 提供 data（恢复时可为空对象）。创建时建议指定稳定 id，省略时由服务端生成。
+每批 1–1000 个操作，按数组顺序执行，全部成功才提交，任意失败全部回滚。
+
+五、多设备与离线同步
+首次 GET /snapshot：缓存 data 及 cursor。记录和分类都带独立 version。
+大账本可以用 GET /snapshot?limit=1000 分批载入，limit 最大 2000。第一页含分类；后续使用相同 cursor 和上一页 nextAfter 作为 after，直到 nextAfter 为 null。期间账本发生写入会返回 409 SNAPSHOT_CHANGED，从第一页重新读取。所有页面拿齐后再替换本地账本。
+后续 GET /sync?cursor=已保存游标&limit=200。
+返回 changes、nextCursor、until、hasMore。后续页必须传同一个 until：
+  GET /sync?cursor=nextCursor&until=首次返回的until&limit=200
+按事件顺序应用变化，deleted=true 时删除本地活动记录；同一 id 只接受不低于本地 version 的变化。先持久化本页变化和游标，再请求下一页。
+changes 包含创建、修改、删除、分类迁移和备份恢复。服务端默认保留 30 天的变化内容。HTTP 409 SYNC_RESET_REQUIRED 表示游标超过留存期，必须取新快照，已有待提交的离线操作继续保留。
+服务器返回 409 VERSION_CONFLICT 时，error.details.current 为最新记录，客户端保留离线修改并让用户选择处理方式，不自动覆盖。
+dist/api-client.mjs 提供 SuijiClient 和 PersistentOutbox。队列持久化逻辑由客户端传入；失败或冲突会保留队列，重试使用原 Key，并检查队列所属账号。SuijiClient.pull 的 onChanges 回调同时收到 changes 和 nextCursor，应一起持久化后再返回。
+小程序可复制 clients/miniprogram 下的两个 JS 文件；手机接入说明见 clients/mobile。
+
+六、统一统计
+GET /statistics?start=2026-12-01&end=2026-12-31&period=day&level=parent
+period 为 day 或 month；level 为 parent 或 detail。也支持 kind、category、q 筛选。
+返回 totals（income、expense、refund、net、count）、expenseGroups、incomeGroups、trend 和 cursor。
+所有金额为整数分。汇总在 JSON 安全整数范围内为数字，超出范围时为十进制整数字符串，请用精确整数类型解析。expense 为支出减退款，net 为收入减净支出。count 不包含内部转账。
+trend 仅包含有记录的日期或月份；图表可为缺失项补零。
+网页统计已使用这个接口，其他端直接使用相同结果。
+
+七、备份
+GET /backups/export：当前账号全部账目和分类，兼容原来的 JSON 备份格式。
+POST /backups/restore：body={"baseCursor":最新快照cursor,"data":备份内容}，并携带 Idempotency-Key。
+恢复会替换当前账号活动账本。整本替换可改变同 ID 分类的类型，前提是恢复后每条账目仍匹配自己的分类。账本已被其他设备更新时返回 409 RESTORE_CONFLICT。恢复操作仍产生删除标记和更新事件，供其他端同步。
+恢复请求（含外层对象）上限为 32 MiB，其他普通写请求仍为 10 MiB。可恢复账本最多 100,000 条活动记录和 1,000 个分类。网页 CSV/TSV 解析后通过 /batch 提交；小程序快速记账可直接使用逐笔接口。
+
+八、错误格式
+  {"error":{"code":"VERSION_CONFLICT","message":"说明","details":{"current":最新记录}},"requestId":"排查用编号"}
+常用状态：400 参数错误、401 登录/刷新失效、403 来源或 CSRF 拒绝、404 记录不存在、409 账号、游标、幂等或数据冲突、410 已删除内容超过恢复期限、413 内容过大、415 请求媒体类型错误、429 限流、503 服务繁忙或数据库不可用。
+批量失败时 details.operationIndex 指出从 0 开始的失败操作位置。
+
+九、部署与接入边界
+生产服务使用 HTTPS。小程序请求域名需要按平台要求配置；原生 App 的 Token 应存入操作系统安全凭据存储。小程序示例按 HTTPS 来源和账号隔离存储，旧版全局凭据无法确认来源，升级后应重新登录原服务。
+提供了账号密码登录；微信一键登录需要另行配置真实 AppID 与服务端 Secret。
+包内包含可用的网页端、统一后端、SDK 和小程序接入示例；小程序与手机原生界面需基于这套 API 开发。

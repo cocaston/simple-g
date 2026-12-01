@@ -1,0 +1,14 @@
+手机 App 与小程序、网页共用 /api/v1。业务字段和状态码没有平台差异。
+
+1. POST /auth/login，请求 mode=token，收到 accessToken 与 refreshToken。
+2. 访问业务接口时发送 Authorization: Bearer <accessToken>。
+3. accessToken 最长 15 分钟；失效后 POST /auth/refresh，body 包含 mode=token 和 refreshToken。替换保存返回的两个新 Token。refreshToken 绝对有效期 30 天，刷新不延长此期限。
+4. 同一设备只允许一个刷新请求同时执行。旧刷新 Token 再次使用会撤销该设备会话。
+5. 手机原生应用应把 Token 放入操作系统提供的安全凭据存储；不要放在日志、URL 或明文配置文件中。
+6. 每笔账目在客户端生成稳定 id；每次逻辑写入生成固定 Idempotency-Key。超时重试要使用原 id、原请求内容、原 Key。
+7. 修改和删除发送记录最新 version。收到 409 VERSION_CONFLICT 后，读取 error.details.current，保留本地修改并让用户处理冲突，不自动覆盖。
+8. 首次登录 GET /snapshot，缓存返回的数据及 cursor。以后 GET /sync?cursor=...，按页应用 changes；deleted=true 表示删除。分页时携带首次返回的 until，应用完本页并持久化后才能推进 nextCursor。
+9. GET /statistics 提供各端共用的统计结果。金额单位一律为人民币“分”，使用整数。
+10. 参考 dist/api-client.mjs 的 SDK 逻辑；它支持注入网络传输、Token 存取与 ID 生成方法。
+
+这份包提供 API、SDK 与接入示例；手机原生界面和小程序界面可基于这些接口开发。微信一键登录不包含在账号密码登录中，如需该能力还需配置小程序 AppID 和服务端 Secret。

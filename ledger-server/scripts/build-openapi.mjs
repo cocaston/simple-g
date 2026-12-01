@@ -1,0 +1,78 @@
+import fs from 'node:fs';
+import {ENTITY_ID_PATTERN, ENTITIES, OPERATION_RULES, MAX_OPERATIONS, MAX_BACKUP_BYTES, MAX_BACKUP_RECORDS,
+ MAX_BACKUP_CATEGORIES, MAX_CATEGORY_NAME, MAX_TRANSACTION_CENTS, MAX_NOTE_LENGTH, MAX_SOURCE_LENGTH,
+ MAX_EXTERNAL_ID_LENGTH, kinds} from '../dist/core.mjs';
+const ref=n=>({$ref:'#/components/schemas/'+n}),idParameter={name:'id',in:'path',required:true,schema:{type:'string',pattern:ENTITY_ID_PATTERN}},keyParameter={name:'Idempotency-Key',in:'header',required:true,schema:{type:'string',minLength:8,maxLength:100},description:'同一逻辑请求重试时保留相同 Key 和内容；至少保留 7 天。'};
+const scalar={id:{type:'string',pattern:ENTITY_ID_PATTERN},version:{type:'integer',minimum:1},date:{type:'string',format:'date'},kind:{type:'string',enum:Object.keys(kinds)},cents:{type:'integer',minimum:1,maximum:MAX_TRANSACTION_CENTS},category:{type:'string'},note:{type:'string',maxLength:MAX_NOTE_LENGTH},source:{type:'string',maxLength:MAX_SOURCE_LENGTH},externalId:{type:'string',maxLength:MAX_EXTERNAL_ID_LENGTH}};
+const response=schema=>({description:'成功',content:{'application/json':{schema}}});const request=schema=>({required:true,content:{'application/json':{schema}}});
+const accountParameter={name:'X-Suiji-User',in:'header',schema:{type:'string'},description:'本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。'};
+const paths={};function add(path,method,summary,{body,result={type:'object'},parameters=[],publicRoute=false,status='200',description=''}={}){paths[path]??={};paths[path][method]={summary,description,security:publicRoute?[]:[{bearerAuth:[]},{cookieAuth:[]}],parameters:publicRoute?parameters:[...parameters,accountParameter],...body?{requestBody:request(body)}:{},responses:{[status]:response(result),400:{$ref:'#/components/responses/Error'},401:{$ref:'#/components/responses/Error'},403:{$ref:'#/components/responses/Error'},404:{$ref:'#/components/responses/Error'},409:{$ref:'#/components/responses/Error'},...body?{413:{$ref:'#/components/responses/Error'},415:{$ref:'#/components/responses/Error'}}:{},429:{$ref:'#/components/responses/Error'}}};}
+add('/health','get','服务健康状态',{publicRoute:true,description:'检查数据库读取。无法读取时返回 503 DATABASE_UNAVAILABLE。'});paths['/health'].get.responses[503]={$ref:'#/components/responses/Error'};
+add('/auth/login','post','账号密码登录',{publicRoute:true,body:{type:'object',required:['username','password'],properties:{username:{type:'string'},password:{type:'string',format:'password'},mode:{type:'string',enum:['cookie','token'],default:'cookie'},device:{type:'string',maxLength:100}}},result:ref('Auth'),description:'网页使用 cookie；小程序及手机 mode=token。Cookie Token 不返回到响应体。'});
+const loginRetry=(description)=>({description,headers:{'Retry-After':{description:'再次尝试前建议等待的秒数',schema:{type:'integer',minimum:1}}},content:{'application/json':{schema:ref('Error')}}});
+paths['/auth/login'].post.responses[429]=loginRetry('密码失败次数超过限额。');
+paths['/auth/login'].post.responses[503]=loginRetry('密码校验队列已满或排队超时。');
+add('/auth/refresh','post','旋转刷新凭证',{publicRoute:true,body:{type:'object',properties:{mode:{type:'string',enum:['cookie','token']},refreshToken:{type:'string'}}},result:ref('Auth'),parameters:[accountParameter],description:'token 模式发送 refreshToken；cookie 模式发送 X-Suiji-Refresh: 1，并通过 Origin 校验。旧刷新凭证复用会撤销该设备会话。'});
+add('/auth/me','get','当前账号及会话',{result:ref('Auth')});add('/auth/logout','post','退出当前或全部设备',{body:{type:'object',properties:{allSessions:{type:'boolean',default:false}}}});add('/auth/password','post','修改密码并撤销全部会话',{body:{type:'object',required:['currentPassword','newPassword'],properties:{currentPassword:{type:'string',format:'password'},newPassword:{type:'string',minLength:12,maxLength:128,format:'password'}}}});add('/auth/sessions','get','列出登录设备');add('/auth/sessions/{id}','delete','撤销指定设备会话',{parameters:[idParameter]});
+paths['/auth/password'].post.responses[503]=loginRetry('密码校验队列已满或排队超时。');
+for(const [route,name] of [['transactions','Transaction'],['categories','Category']]){const input=ref(name+'Input');add('/'+route,'get',route==='transactions'?'筛选与分页查询账目':'列出当前分类',{parameters:route==='transactions'?['start','end','kind','category','q','page','limit'].map(n=>({name:n,in:'query',schema:n==='page'||n==='limit'?{type:'integer',minimum:1,...n==='limit'?{maximum:200}:{}}:{type:'string'}})):[]});add('/'+route,'post','创建'+name,{body:input,parameters:[keyParameter],status:'201',description:'建议客户端提供稳定 id，避免网络超时后重复创建。'});add('/'+route+'/{id}','get','读取单条'+name,{parameters:[idParameter]});add('/'+route+'/{id}','patch','修改'+name,{body:{allOf:[input,{type:'object',required:['version'],properties:{version:scalar.version}}]},parameters:[idParameter,keyParameter],description:'PATCH 只需发送待修改字段和 version。version 冲突返回 409 及 current。'});add('/'+route+'/{id}','delete','软删除'+name,{body:{type:'object',required:['version'],properties:{version:scalar.version,...route==='categories'?{replacementId:{type:'string',description:'分类被账目使用时必须指定同类型迁移分类'}}:{}}},parameters:[idParameter,keyParameter]});add('/'+route+'/{id}/restore','post','恢复已删除'+name,{body:{type:'object',required:['version'],properties:{version:scalar.version}},parameters:[idParameter,keyParameter]});}
+add('/batch','post','原子批量修改',{body:{type:'object',required:['operations'],properties:{operations:{type:'array',minItems:1,maxItems:MAX_OPERATIONS,items:ref('Operation')}}},parameters:[keyParameter],description:'全部成功才提交；失败时全部回滚。操作按数组顺序执行。返回所有 changes events 与当前 cursor。'});
+add('/snapshot','get','获取当前完整账本和同步起点',{description:'首次登录或本地缓存丢失时使用。返回 data.categories、data.records（含 version）和 cursor；后续使用增量同步。较大账本可使用分页快照。第一页指定 limit，后续带 cursor 和上一页 nextAfter。并发写入时返回 409 SNAPSHOT_CHANGED，应从第一页重新读取。',parameters:[{name:'limit',in:'query',schema:{type:'integer',minimum:1,maximum:2000}},{name:'cursor',in:'query',schema:{type:'integer',minimum:0}},{name:'after',in:'query',schema:{type:'string'}}]});
+add('/sync','get','按游标拉取增量变化',{parameters:['cursor','until','limit'].map(n=>({name:n,in:'query',schema:{type:'integer',minimum:n==='limit'?1:0,...n==='limit'?{maximum:500}:{}}})),description:'首次请求固定 until；后续页携带相同 until。按 changes 顺序写入缓存，deleted=true 删除缓存记录。持久化本页后推进 nextCursor。游标早于服务端留存下界时返回 409 SYNC_RESET_REQUIRED，请重新读取快照。'});
+add('/statistics','get','各端共用收支统计',{parameters:['start','end','kind','category','q','period','level'].map(n=>({name:n,in:'query',schema:{type:'string',...n==='period'?{enum:['day','month']}:n==='level'?{enum:['parent','detail']}:{}}})),description:'金额单位分，安全整数范围内为 JSON 整数，超出范围为精确的十进制字符串。返回 totals、expenseGroups、incomeGroups、trend、cursor；支出扣除退款，转账不计入收支。无记录日期不产生 trend 项。'});
+add('/backups/export','get','导出当前账号 JSON 备份');add('/backups/restore','post','原子恢复备份',{body:{type:'object',required:['baseCursor','data'],properties:{baseCursor:{type:'integer'},data:ref('Backup')}},parameters:[keyParameter],description:`替换当前账号账本，必须提供最新快照 cursor。请求上限为 ${MAX_BACKUP_BYTES/(1024*1024)} MiB。恢复产生同步事件。`});
+// PATCH 使用可选字段结构，POST 所需字段在各 POST 操作内指定。
+const transactionInput={type:'object',properties:scalar},categoryInput={type:'object',properties:{id:scalar.id,name:{type:'string',minLength:1,maxLength:MAX_CATEGORY_NAME},type:{type:'string',enum:['expense','income']}}};const createInput={
+ transaction:{allOf:[ref('TransactionInput'),{required:['date','kind','cents'],if:{properties:{kind:{not:{const:'transfer'}}}},then:{required:['category']}}]},
+ category:{allOf:[ref('CategoryInput'),{required:['name','type']}]},
+};
+paths['/transactions'].post.requestBody.content['application/json'].schema=createInput.transaction;
+paths['/categories'].post.requestBody.content['application/json'].schema=createInput.category;
+for(const [route,name] of [['transactions','Transaction'],['categories','Category']]){
+ const restore=paths['/'+route+'/{id}/restore'].post;
+ restore.requestBody.content['application/json'].schema={allOf:[ref(name+'Input'),{required:['version']}]};
+ restore.responses[410]={$ref:'#/components/responses/Error'};
+}
+paths['/snapshot'].get.responses[413]={$ref:'#/components/responses/Error'};
+paths['/backups/export'].get.responses[413]={$ref:'#/components/responses/Error'};
+
+
+const schemas={TransactionInput:transactionInput,CategoryInput:categoryInput};
+const metadata={version:scalar.version,updatedAt:{type:'string',format:'date-time'},deleted:{type:'boolean'}};
+schemas.Transaction={allOf:[ref('TransactionInput'),{type:'object',required:['id','date','kind','cents','version','updatedAt','deleted'],properties:{...metadata,createdAt:{type:'string',format:'date-time'}}}]};
+schemas.Category={allOf:[ref('CategoryInput'),{type:'object',required:['id','name','type','version','updatedAt','deleted'],properties:metadata}]};
+schemas.Operation={oneOf:Object.entries(OPERATION_RULES).map(([action,rule])=>({
+ type:'object',
+ required:['entity','action',...(rule.version?['id','version']:[]),...(rule.data?['data']:[])],
+ properties:{entity:{enum:ENTITIES},action:{const:action},id:scalar.id,version:scalar.version,data:{type:'object'},replacementId:scalar.id},
+ ...(rule.data?{allOf:ENTITIES.map(entity=>({
+  if:{required:['entity'],properties:{entity:{const:entity}}},
+  then:{properties:{data:action==='create'?createInput[entity]:ref(entity==='category'?'CategoryInput':'TransactionInput')}},
+ }))}:{}),
+}))};
+schemas.Backup={type:'object',required:['version','records','categories'],properties:{
+ version:{const:1},
+ records:{type:'array',maxItems:MAX_BACKUP_RECORDS,items:{allOf:[createInput.transaction,{required:['id','note'],properties:{createdAt:{type:'string',maxLength:64}}}]}},
+ categories:{type:'array',maxItems:MAX_BACKUP_CATEGORIES,items:{allOf:[createInput.category,{required:['id']}]}},
+ exportedAt:{type:'string',format:'date-time'},
+}};
+schemas.Auth={type:'object',properties:{userId:{type:'string'},username:{type:'string'},sessionId:{type:'string'},mode:{enum:['cookie','token']},csrfToken:{type:'string'},accessToken:{type:'string'},refreshToken:{type:'string'},expiresAt:{type:'integer',description:'毫秒 Unix 时间戳'},refreshExpiresAt:{type:'integer'}}};
+schemas.Error={type:'object',required:['error','requestId'],properties:{error:{type:'object',required:['code','message'],properties:{code:{type:'string'},message:{type:'string'},details:{type:'object'}}},requestId:{type:'string'}}};
+const securitySchemes={bearerAuth:{type:'http',scheme:'bearer',bearerFormat:'opaque token'},cookieAuth:{type:'apiKey',in:'cookie',name:'__Host-suiji_access'}};
+const schema={openapi:'3.1.0',info:{title:'随记统一 API',version:'1.0.0',description:'网页端、小程序与手机 App 共用同一业务 API。CNY 整数分；自然日期 YYYY-MM-DD。认证区分 Cookie 与 Bearer 传输方式，业务接口相同。'},servers:[{url:'/api/v1'}],paths,components:{securitySchemes,parameters:{IdempotencyKey:keyParameter},responses:{Error:response(ref('Error'))},schemas}};
+
+schemas.Event={type:'object',required:['entity','id','data','cursor'],properties:{entity:{enum:['category','transaction']},id:scalar.id,cursor:{type:'integer'},data:{oneOf:[ref('Category'),ref('Transaction')]}}};
+schemas.ExactCents={oneOf:[{type:'integer',minimum:Number.MIN_SAFE_INTEGER,maximum:Number.MAX_SAFE_INTEGER},{type:'string',pattern:'^-?[0-9]+$'}]};
+schemas.Totals={type:'object',properties:{...Object.fromEntries(['income','expense','refund','net'].map(k=>[k,ref('ExactCents')])),count:{type:'integer'}}};
+schemas.Snapshot={type:'object',required:['cursor','data'],properties:{cursor:{type:'integer'},nextAfter:{type:['string','null']},data:{type:'object',properties:{version:{const:1},categories:{type:'array',items:ref('Category')},records:{type:'array',items:ref('Transaction')}}}}};
+schemas.Sync={type:'object',properties:{changes:{type:'array',items:ref('Event')},nextCursor:{type:'integer'},until:{type:'integer'},hasMore:{type:'boolean'}}};
+schemas.Group={type:'object',properties:{name:{type:'string'},amount:ref('ExactCents'),count:{type:'integer'},ids:{type:'array',items:{type:'string'}}}};
+schemas.Statistics={type:'object',properties:{currency:{const:'CNY'},unit:{const:'cent'},totals:ref('Totals'),expenseGroups:{type:'array',items:ref('Group')},incomeGroups:{type:'array',items:ref('Group')},trend:{type:'array',items:{allOf:[ref('Totals'),{type:'object',properties:{date:{type:'string'}}}]}},cursor:{type:'integer'}}};
+const setResponse=(p,m,schema,status='200')=>paths[p][m].responses[status]=response(schema);
+setResponse('/backups/export','get',ref('Backup'));
+setResponse('/snapshot','get',ref('Snapshot'));setResponse('/sync','get',ref('Sync'));setResponse('/statistics','get',ref('Statistics'));
+setResponse('/batch','post',{type:'object',properties:{events:{type:'array',items:ref('Event')},cursor:{type:'integer'}}});
+setResponse('/transactions','get',{type:'object',properties:{items:{type:'array',items:ref('Transaction')},total:{type:'integer'},page:{type:'integer'},limit:{type:'integer'},hasMore:{type:'boolean'}}});
+setResponse('/categories','get',{type:'object',properties:{items:{type:'array',items:ref('Category')}}});
+for(const [route,name] of [['transactions','Transaction'],['categories','Category']]){const result={type:'object',properties:{data:ref(name),cursor:{type:'integer'}}};setResponse('/'+route,'post',result,'201');setResponse('/'+route+'/{id}','get',{type:'object',required:['data'],properties:{data:ref(name)}});for(const method of ['patch','delete'])setResponse('/'+route+'/{id}',method,result);setResponse('/'+route+'/{id}/restore','post',result);}
+fs.writeFileSync('dist/openapi.json',JSON.stringify(schema,null,2));fs.mkdirSync('clients/miniprogram',{recursive:true});fs.copyFileSync('dist/api-client.mjs','clients/miniprogram/sdk.js');

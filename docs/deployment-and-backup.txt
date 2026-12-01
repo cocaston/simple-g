@@ -1,0 +1,61 @@
+随记服务器版 3.0.0 · 统一 API v1
+
+一、运行
+在项目的 ledger-server 目录执行：
+  docker compose build
+  docker compose run --rm ledger node admin.mjs create-user
+按终端提示设置用户名和密码（12–128 个字符，密码不显示）。
+  docker compose up -d
+本机打开 http://localhost:4180；接口文档为 http://localhost:4180/docs.html 。
+没有默认账号、密码或固定 Token。账号需要由你初始化。
+
+二、Linux 服务器
+复制 .env.example 为 .env，设置：
+  APP_ORIGIN=https://你的真实域名
+  COOKIE_SECURE=true
+  CORS_ORIGINS=（只有独立浏览器前端有需要时才配置额外来源，逗号分隔）
+  TRUSTED_PROXIES=（Node 所见的直接反向代理地址，可填写多个 IP，用逗号分隔）
+  LEDGER_HISTORY_DAYS=30
+在宿主机用 Caddy 或 Nginx 为域名提供 HTTPS，反向代理到 127.0.0.1:4180，保留原始 Host。参考 Caddyfile.example。
+应用只允许本机地址关闭 Secure Cookie。线上使用 HTTPS 和 COOKIE_SECURE=true。
+使用反向代理时，请让代理重建 X-Forwarded-For，并确认 TRUSTED_PROXIES 填写的是 Node 所见的代理地址。原生宿主机部署通常是 127.0.0.1；Docker 环境可能是容器所见的网桥网关。Caddy 默认丢弃不可信来源传入的转发头。直连客户端的转发头不会用于限流。
+本机访问须使用配置的 localhost:4180，不能随意替换 IP。手机或小程序接入部署后的 HTTPS 域名。
+
+三、数据库及升级
+SQLite 数据库位于命名卷 ledger-data 中。重建、停止或重启容器不会删除账目；不要执行 docker compose down -v，-v 会删除数据卷。
+3.0 首次启动会自动将旧服务器版每个账号的 JSON 账本迁移为逐笔账目和分类表，保留 id、金额、分类及账号。不重复迁移。升级前先备份整库。完成迁移后不要直接退回旧程序写入账本。
+旧的 ChatGPT Sites 网址仍是早期的浏览器本地存储版，并未更新成服务器版；可先导出 JSON，再登录新服务器导入。
+完整数据库备份：
+  docker compose exec ledger node backup-db.mjs /app/data/backups/suiji.sqlite
+  docker compose cp ledger:/app/data/backups/suiji.sqlite ./suiji-backup.sqlite
+  chmod 600 ./suiji-backup.sqlite
+整库文件包括账号与密码哈希，应保存在受限目录。先用临时数据卷打开备份，核对账号和账目，再覆盖已有备份。
+日常迁移也可以通过网页下载服务端最新 JSON。JSON 恢复请求上限 32 MiB，账本最多 100,000 笔活动账目和 1,000 个分类。旧账本超限时仍可在网页通过分页快照载入并减少活动记录；JSON 导出会提示使用整库 SQLite 备份。大账本也可用分页 API 读取和修改。
+应用数据库默认保留 30 天的同步历史及已删除记录的内容，可用 LEDGER_HISTORY_DAYS 调整。过旧设备需要重新取快照。到期后只保留阻止旧写入所需的删除标记，单条恢复不可用。幂等请求的回执会保留至少 7 天，以确认曾经提交的操作，即使同步留存期配置更短。清理不影响以前制作的备份，也不等于覆盖磁盘介质。
+确认新账本正常、整库备份可打开后，可手动清理已迁移的旧 JSON 副本：
+  docker compose exec ledger node admin.mjs prune-legacy --after-backup
+未迁移的副本不会被这条命令清理。
+
+四、账号和多端
+网页端、小程序和手机共用 /api/v1。网页通过 Cookie 认证；原生客户端通过 Bearer 认证。业务接口一致。
+同一账号各端使用同一个账本，不同账号数据隔离。没有开放注册；创建更多账号可再次执行 create-user。
+修改密码会撤销所有设备会话；忘记密码可执行：
+  docker compose run --rm ledger node admin.mjs reset-password
+网页每 30 秒拉取变化；也可以在账号菜单中载入最新账目。草稿和待确认的写请求按账号保存在当前浏览器。网络中断后，可用账号菜单“确认上次保存结果”安全重试。共用电脑时请退出账号；管理员也可按需清除该站点的本地数据。
+Token 刷新、幂等、版本冲突和离线队列的完整说明见同目录的 ledger-api-integration.txt。小程序接入示例在 ledger-server/clients/miniprogram，手机说明在 ledger-server/clients/mobile/mobile-api-integration.txt。
+
+五、验证与停止
+  docker compose ps
+  docker compose logs --tail 50 ledger
+  docker compose exec -e TEST_WORK_DIR=/app/data/test-fixtures ledger npm test
+  docker compose down
+健康检查会读取数据库；失败时返回 HTTP 503。测试使用独立 SQLite 文件，执行后会清理测试文件。
+无 Docker 的开发环境可使用 Node.js 24 或更新版本：npm test。
+运行服务前设置 APP_ORIGIN、COOKIE_SECURE 和可选 DB_PATH，然后 node admin.mjs create-user、npm start。
+
+六、接口文档和源码
+dist/openapi.json 为 OpenAPI 3.1 规范，dist/docs.html 为可浏览的文档页。
+scripts/build-openapi.mjs 可重新生成规范并同步小程序 SDK 副本。
+包内不包含测试账号、测试数据库、真实密码或服务器密钥。
+网页可导入 CSV、TSV 和随记 JSON 备份，支持导出 CSV 与 JSON。CSV 可用 Excel 打开。
+
