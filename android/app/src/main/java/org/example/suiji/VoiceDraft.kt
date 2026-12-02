@@ -34,6 +34,14 @@ internal object VoiceDraftParser {
     private val totalWords = Regex("一共|总共|合计|总额|实付")
     private val explicitSeveral = Regex("[两二三四五六七八九十2-9]笔")
     private val perUnit = Regex("每[杯份件个张人斤]|单价")
+    private val noteSeparators = Regex("[,。;、!?\\r\\n]+")
+    private val noteIntro = Regex("^(?:(?:(?:帮我|给我)?记(?:一笔|一下|个账)|刚才|刚刚|早上|上午|中午|下午|晚上|收到|收了|买了)[\\s:]*)+")
+    private val noteAmountPrefix = Regex(
+        "(?:(?:一共|总共|合计|总额|每[杯份件个张人斤]|单价|人民币|" +
+            "(?:平台|商家)?(?:给我)?(?:退款|退了|退回|退给我)|" +
+            "(?:后来|然后|最后)?(?:刷卡|扫码)?(?:花费了?|花了|支付了?|付了|实付|收到|转了))[:\\s]*)+[-−负]?$"
+    )
+    private val noteAmountSuffix = Regex("^(?:左右|整|吧)")
     private val aliases = mapOf(
         "food" to listOf("早饭", "早餐", "午饭", "午餐", "晚饭", "晚餐", "吃饭", "聚餐", "堂食", "外卖"),
         "drink" to listOf("奶茶", "咖啡", "饮料"), "snack" to listOf("零食", "薯片"),
@@ -47,7 +55,8 @@ internal object VoiceDraftParser {
     private data class Amount(val range: IntRange, val cents: Long?, val total: Boolean)
 
     fun parse(source: String, today: LocalDate, selectedDay: LocalDate?, categories: List<Category>): VoiceDraft {
-        val text = Normalizer.normalize(source, Normalizer.Form.NFKC).filterNot(Char::isWhitespace)
+        val normalized = Normalizer.normalize(source, Normalizer.Form.NFKC)
+        val text = normalized.filterNot(Char::isWhitespace)
         val dates = datePattern.findAll(text).toList()
         val withoutDates = StringBuilder(text).apply {
             for (match in dates) for (i in match.range) setCharAt(i, ' ')
@@ -70,7 +79,7 @@ internal object VoiceDraftParser {
                 .singleOrNull { it.isNotBlank() && text.contains(it) }
         } else null
         return VoiceDraft(source, kind, amount, date ?: selectedDay ?: today,
-            selected?.id.orEmpty(), parent, source.take(500),
+            selected?.id.orEmpty(), parent, activityNote(normalized, text, dates, amounts, categories),
             issue = when {
                 hasMultiple -> "听到多个金额。请在原文里保留要记的一笔。"
                 amount == null -> "请核对并填写金额。"
@@ -80,6 +89,40 @@ internal object VoiceDraftParser {
             },
             hasSeveralEntries = hasMultiple,
         )
+    }
+
+    private fun activityNote(
+        normalized: String,
+        text: String,
+        dates: List<MatchResult>,
+        amounts: List<Amount>,
+        categories: List<Category>,
+    ): String {
+        val removed = BooleanArray(text.length)
+        for (date in dates) removed.fill(true, date.range.first, date.range.last + 1)
+        for (amount in amounts) {
+            val range = amount.range
+            val start = noteAmountPrefix.find(text.substring(0, range.first))?.range?.first ?: range.first
+            val end = range.last + 1
+            val suffixLength = noteAmountSuffix.find(text.substring(end))?.value?.length ?: 0
+            removed.fill(true, start, end + suffixLength)
+        }
+        val remaining = buildString {
+            var index = 0
+            for (character in normalized) {
+                if (character.isWhitespace() || !removed[index++]) append(character)
+            }
+        }.trim()
+        val heading = remaining.substringBefore(':', "").trim()
+        val activity = if (heading in kinds.values ||
+            categories.any { heading == it.name || heading == it.parentName }) remaining.substringAfter(':')
+        else remaining
+        return activity.split(noteSeparators)
+            .map { it.trim().replace(noteIntro, "").trim { char -> char.isWhitespace() || char == '.' } }
+            .filter(String::isNotEmpty)
+            .joinToString("，")
+            .take(64)
+            .trimEnd { it.isWhitespace() || it == '，' || it.isHighSurrogate() }
     }
 
     fun explicitKind(text: String): String? = when {

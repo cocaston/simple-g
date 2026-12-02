@@ -6,8 +6,8 @@
 - 统计由服务端计算，提供每日及近 12 个月趋势，以及收入和支出分类汇总。
 - 我的页面可新增、重命名或删除分类，查看待同步账目与退出登录。已有账目的分类在删除时可迁移到其他分类。
 - 新增账目在断网时进入待同步队列，重试时如果服务端找不到原分类，会按类型和名称复用或创建分类。校验失败的账目保留在队列里，其他账目继续同步。修改和删除需要联网。
-- 底栏波形按钮用于切换语音模式。按住录音，松开后确认或修改本机转写的普通话文字。确认后生成一笔可编辑的草稿，金额和日期按本机规则提取，原文带入备注。仅点击「保存」才入账。
-- 左侧菜单的「离线记账模型」用于安装 Qwen2.5-0.5B-Instruct 的 Q4_0 模型，约 429 MB，安装后可在 ARM64 安卓设备上为尚未匹配分类的草稿离线推荐分类。
+- 底栏波形按钮用于切换语音模式。按住录音，松开后由内置中文 Zipformer 模型离线转写。可以确认或修改文字，再生成一笔可编辑的草稿。本机规则提取金额、日期和事项，备注自动填入简短事项。可在草稿里查看原文。仅点击「保存」才入账。
+- 在 ARM64 安卓设备上，首次进入语音记账或打开「离线记账模型」后，应用会在可用的非计费网络上自动下载约 429 MB 的 Qwen2.5-0.5B-Instruct 模型。已下载的部分可续传，安装后可为尚未匹配分类的草稿离线推荐分类。
 - 登录凭证和正式账号的本地队列使用 Android Keystore 加密。测试账号的凭证与队列仅在当前应用进程保留。
 
 ## 构建
@@ -30,7 +30,7 @@ Copy-Item server.properties.example server.local.properties
 .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
 ```
 
-`suijiApiBase` 使用 HTTPS，可包含部署路径。`suijiLedgerModelUrl` 是应用内 Qwen 的下载地址，`suijiSpeechModelUrl` 是构建时 Vosk 的下载地址。`server.local.properties` 已被 Git 忽略。CI 可用 `SUIJI_API_BASE`、`SUIJI_LEDGER_MODEL_URL`、`SUIJI_SPEECH_MODEL_URL`，或使用对应的 `-P` 参数。优先级依次为 `-P` 参数、环境变量、本地文件、模板。修改配置后重新构建 APK。
+`suijiApiBase` 使用 HTTPS，可包含部署路径。`suijiLedgerModelUrl` 是应用内 Qwen 的下载地址，`suijiSpeechModelUrl` 是构建时 Zipformer 模型的下载地址。`server.local.properties` 已被 Git 忽略。CI 可用 `SUIJI_API_BASE`、`SUIJI_LEDGER_MODEL_URL`、`SUIJI_SPEECH_MODEL_URL`，或使用对应的 `-P` 参数。优先级依次为 `-P` 参数、环境变量、本地文件、模板。修改配置后重新构建 APK。
 
 `suijiApplicationId` 也可用 `SUIJI_ANDROID_APPLICATION_ID` 或 `-PsuijiApplicationId` 设置。要覆盖已有安装并保留本地账目，请使用相同的应用 ID 和签名。构建 APK 时只填入该 APK 用户需要访问的服务器地址。
 
@@ -38,10 +38,11 @@ APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。最低要求为 Android
 
 调试 APK 可用于安装体验。发布版本需要使用自有签名密钥，再生成发行 APK 或 AAB。
 
-首次构建会下载约 42 MB 的 Vosk 普通话模型并校验 SHA-256。已有对应模型压缩包时，可用 `-PsuijiSpeechModel=压缩包路径` 构建。安装包已包含该模型。
+首次构建会下载约 21 MB 的 Zipformer 模型压缩包和约 50 MB 的 sherpa-onnx Android AAR，并校验 SHA-256。已有文件时可用 `-PsuijiSpeechModel=压缩包路径` 和 `-PsuijiSpeechRuntime=AAR 路径` 构建。语音引擎和模型随安装包提供。
 
 ## 第三方组件
 
-- Vosk Android 引擎和 Vosk 普通话模型使用 [Apache 2.0 许可证](app/src/main/assets/licenses/vosk-apache-2.0.txt)。
+- sherpa-onnx 和普通话 Zipformer 模型使用 Apache 2.0 许可证。 [许可证](app/src/main/assets/licenses/sherpa-onnx-apache-2.0.txt) · [模型说明](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-ctc/zipformer-ctc-models.html)
+- 随 sherpa-onnx 打包的 ONNX Runtime 使用 MIT 许可证。 [许可证](app/src/main/assets/licenses/onnx-runtime-mit.txt) · [第三方声明](app/src/main/assets/licenses/onnx-runtime-third-party.txt)
 - 应用随附 [llama-android](app/src/main/assets/licenses/llama-android-mit.txt) 和 [llama.cpp](app/src/main/assets/licenses/llama-cpp-mit.txt) 的 MIT 许可证。
 - Qwen2.5-0.5B-Instruct-GGUF 由应用按需下载，使用 Apache 2.0 许可证。 [Qwen 模型说明](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF)

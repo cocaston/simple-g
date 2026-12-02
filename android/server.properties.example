@@ -5,4 +5,4 @@ suijiApplicationId=org.example.suiji
 
 # 可以更换为提供相同模型文件的 HTTPS 镜像。构建和下载都会校验文件内容。
 suijiLedgerModelUrl=https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/master/qwen2.5-0.5b-instruct-q4_0.gguf
-suijiSpeechModelUrl=https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip
+suijiSpeechModelUrl=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01.tar.bz2

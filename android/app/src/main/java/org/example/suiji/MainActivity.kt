@@ -12,6 +12,7 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Bundle
 import android.text.InputFilter
@@ -45,14 +46,29 @@ class MainActivity : Activity() {
     private val executor = Executors.newSingleThreadExecutor()
     private val speechWorker = Executors.newSingleThreadExecutor()
     private val draftWorker = Executors.newSingleThreadExecutor()
+    private val modelWorker = Executors.newSingleThreadExecutor()
     private lateinit var ledgerModel: LedgerModel
+    private val modelPreferences by lazy { getSharedPreferences("offline_model", MODE_PRIVATE) }
+    private var attemptedModelNetwork: Network? = null
     private var modelDownloading = false
     private var modelDownloadProgress = 0
+    private var modelDownloadMessage: String? = null
     private var updateModelDialog: ((String?) -> Unit)? = null
     private val connectivity by lazy { requireNotNull(getSystemService(ConnectivityManager::class.java)) }
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = runOnUiThread {
             if (started && account != null) refresh()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = runOnUiThread {
+            if (!started) return@runOnUiThread
+            maybeDownloadModel()
+            updateModelDialog?.invoke(modelDownloadMessage)
+        }
+
+        override fun onLost(network: Network) = runOnUiThread {
+            if (attemptedModelNetwork == network) attemptedModelNetwork = null
+            if (started) updateModelDialog?.invoke(modelDownloadMessage)
         }
     }
     private var registered = false
@@ -120,7 +136,8 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         started = true
-        if (voiceMode) holdVoice.warmUp()
+        attemptedModelNetwork = null
+        maybeDownloadModel()
         if (!registered) {
             registered = runCatching { connectivity.registerDefaultNetworkCallback(networkCallback); true }.getOrDefault(false)
         }
@@ -141,6 +158,7 @@ class MainActivity : Activity() {
         holdVoice.releaseModel()
         speechWorker.shutdown()
         draftWorker.shutdown()
+        modelWorker.shutdown()
         executor.shutdown()
         super.onDestroy()
     }
@@ -450,7 +468,9 @@ class MainActivity : Activity() {
         addView(iconAction(icon, title, visibleLabel = false) {
             voiceMode = !voiceMode
             deferredVoiceRender = false
-            if (voiceMode) holdVoice.warmUp() else holdVoice.releaseModel()
+            if (voiceMode) {
+                prepareOfflineModel()
+            } else holdVoice.releaseModel()
             render(keepScroll = true)
         }.apply {
             background = actionSurface(Palette.heroHighlight, 19)
@@ -584,11 +604,59 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun prepareOfflineModel() {
+        if (!ledgerModel.supported || ledgerModel.installed) return
+        modelPreferences.edit().putBoolean("prepare_on_unmetered", true).apply()
+        if (!modelDownloading) attemptedModelNetwork = null
+        maybeDownloadModel()
+    }
+
+    private fun maybeDownloadModel() {
+        if (!started || isFinishing || isDestroyed || modelDownloading || !ledgerModel.supported ||
+            ledgerModel.installed || !modelPreferences.getBoolean("prepare_on_unmetered", false)) return
+        val network = ledgerModel.automaticNetwork()
+        if (network == null) {
+            attemptedModelNetwork = null
+            return
+        }
+        if (attemptedModelNetwork == network) return
+        attemptedModelNetwork = network
+        startModelDownload(network)
+    }
+
+    private fun startModelDownload(network: Network? = null) {
+        if (modelDownloading || !ledgerModel.supported || ledgerModel.installed) return
+        modelDownloading = true
+        modelDownloadMessage = null
+        modelDownloadProgress = 0
+        updateModelDialog?.invoke(null)
+        modelWorker.execute {
+            val result = runCatching {
+                ledgerModel.download(network) { percent ->
+                    runOnUiThread {
+                        modelDownloadProgress = percent
+                        updateModelDialog?.invoke(null)
+                    }
+                }
+            }
+            runOnUiThread {
+                modelDownloading = false
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                modelDownloadMessage = if (result.isFailure && (network == null || ledgerModel.automaticNetwork() == network)) {
+                    "模型下载未完成，可继续下载。"
+                } else null
+                updateModelDialog?.invoke(modelDownloadMessage)
+                if (network == null && updateModelDialog == null) modelDownloadMessage?.let(::message)
+                if (network != null) maybeDownloadModel()
+            }
+        }
+    }
+
     private fun showLedgerModel() {
         val status = label("", 14f, Palette.muted).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         val form = formBody().apply { addView(status) }
         val dialog = AlertDialog.Builder(this).setTitle("离线记账模型").setView(form)
-            .setNegativeButton("关闭", null).setPositiveButton("下载模型", null).create()
+            .setNegativeButton("关闭", null).setPositiveButton("立即下载", null).create()
         showDialog(dialog)
         val download = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
         fun update(statusOverride: String? = null) {
@@ -597,7 +665,8 @@ class MainActivity : Activity() {
                 ledgerModel.installed -> "Qwen2.5-0.5B 已就绪，语音草稿可离线使用模型。"
                 modelDownloading && modelDownloadProgress == 100 -> "正在校验模型…"
                 modelDownloading -> "正在下载 · $modelDownloadProgress%"
-                else -> "Qwen2.5-0.5B-Instruct 约 429 MB。下载一次后可离线推荐分类。"
+                ledgerModel.automaticNetwork() == null -> "约 429 MB，将在可用的非计费网络上自动下载。"
+                else -> "Qwen2.5-0.5B-Instruct 约 429 MB。下载后可离线推荐分类。"
             }
             download.visibility = if (ledgerModel.supported && !ledgerModel.installed && !modelDownloading) View.VISIBLE else View.GONE
         }
@@ -607,30 +676,9 @@ class MainActivity : Activity() {
             if (openedDialog === dialog) openedDialog = null
             if (updateModelDialog === updateDialog) updateModelDialog = null
         }
-        update()
-        download.setOnClickListener {
-            if (modelDownloading) return@setOnClickListener
-            modelDownloading = true
-            modelDownloadProgress = 0
-            update()
-            draftWorker.execute {
-                val result = runCatching {
-                    ledgerModel.download { percent ->
-                        runOnUiThread {
-                            modelDownloadProgress = percent
-                            updateModelDialog?.invoke(null)
-                        }
-                    }
-                }
-                runOnUiThread {
-                    modelDownloading = false
-                    if (isDestroyed || isFinishing) return@runOnUiThread
-                    val error = if (result.isSuccess) null else "模型下载未完成，可以继续下载。"
-                    updateModelDialog?.invoke(error)
-                    if (error != null && updateModelDialog == null) message(error)
-                }
-            }
-        }
+        update(modelDownloadMessage)
+        download.setOnClickListener { startModelDownload() }
+        prepareOfflineModel()
     }
 
     private fun refreshAfterVoice() {
