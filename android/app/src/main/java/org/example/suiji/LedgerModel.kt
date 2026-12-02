@@ -113,33 +113,26 @@ internal class LedgerModel(context: Context) {
         }
     }
 
-    fun supplement(draft: VoiceDraft, categories: List<Category>): VoiceDraft {
-        if (!installed || !needsCategory(draft)) return draft
-        val eligible = categories.filter { it.type == VoiceDraftParser.categoryType(draft.kind) }
-        val parents = eligible.filter { it.childName.isNotBlank() }.map(Category::parentName).toSet()
-        val possible = eligible.filter {
-            (draft.parent == null || it.parentName == draft.parent) &&
-                (it.childName.isNotBlank() || it.name !in parents)
-        }.take(36)
-        if (possible.isEmpty()) return draft
+    fun supplement(draft: VoiceDraft, categories: List<Category>, possible: List<Category>): VoiceDraft {
+        if (!installed || possible.isEmpty()) return draft
         val choices = possible.mapIndexed { index, category -> "${index + 1}. ${category.name.take(36)}" }
         val source = draft.source.replace('\n', ' ').replace('\r', ' ').take(350)
         val input = "记账原文：$source\n候选分类：\n${choices.joinToString("\n")}"
         return runBlocking {
             val model = Llama.loadModel(file.absolutePath, LlamaConfig(contextSize = 2048, temperature = 0f))
             try {
-                val result = Llama.complete(model, input, systemPrompt = "你是中文记账助手。从候选分类中选最贴切的一项，原样输出编号，无合适的输出0。", maxTokens = 12)
+                val result = Llama.complete(model, input,
+                    systemPrompt = "你是中文记账助手。只有明确匹配时才选具体子类。只能判断大类时选该大类的其他，大类也不明确或没有对应选项时输出0。只输出编号。",
+                    maxTokens = 12)
                 val index = result.text.trim().toIntOrNull() ?: return@runBlocking draft
                 val selected = possible.getOrNull(index - 1) ?: return@runBlocking draft
-                val issue = draft.issue?.takeUnless { it.startsWith("请在「") }
-                draft.copy(category = selected.id, issue = issue)
+                if (selected.id.isEmpty()) draft.withCategoryFallback(categories, selected.parentName)
+                else draft.copy(category = selected.id, parent = selected.parentName, fallbackCategory = null)
             } finally {
                 Llama.releaseModel(model)
             }
         }
     }
-
-    fun needsCategory(draft: VoiceDraft) = !draft.hasSeveralEntries && draft.kind != "transfer" && draft.category.isEmpty()
 }
 
 private fun File.outputStreamForDownload(append: Boolean) = java.io.FileOutputStream(this, append).buffered()

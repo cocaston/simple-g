@@ -47,30 +47,33 @@ internal class LedgerRepository(context: Context) {
         queue = items
     }
 
-    data class SaveResult(val synced: Boolean, val message: String)
+    data class SaveResult(val message: String, val entry: Entry? = null)
 
-    fun saveNew(entry: Entry): SaveResult {
+    fun saveNew(entry: Entry, fallback: CategorySnapshot? = null, onQueued: (Pending) -> Unit = {}): SaveResult {
         require(queue.size < 100) { "待同步的账目已达 100 笔，请先同步" }
         val draft = Pending(entry, UUID.randomUUID().toString(),
-            snapshotCategory(entry.category), recoverCategory = entry.category.isNotBlank())
+            snapshotCategory(entry.category) ?: fallback, recoverCategory = entry.category.isNotBlank())
         saveQueue(queue + draft)
+        onQueued(draft)
         return try {
-            val problem = syncPending()[entry.id]
-            if (problem == null) SaveResult(true, "已记一笔")
-            else SaveResult(false, "已加入待同步队列 · $problem")
+            var saved: Entry? = null
+            val problem = syncPending { if (it.id == entry.id) saved = it }[entry.id]
+            if (problem == null) SaveResult("已记一笔", saved)
+            else SaveResult("已加入待同步队列 · $problem")
         } catch (_: IOException) {
-            SaveResult(false, "已加入待同步队列，联网后会重试")
+            SaveResult("已加入待同步队列，联网后会重试")
         } catch (error: ApiFailure) {
-            SaveResult(false, "已加入待同步队列 · ${error.message}")
+            SaveResult("已加入待同步队列 · ${error.message}")
         }
     }
 
-    fun syncPending(): Map<String, String> = syncPendingEntries(queue, ::submitPending, ::discardPending)
+    fun syncPending(onSaved: (Entry) -> Unit = {}): Map<String, String> =
+        syncPendingEntries(queue, { onSaved(submitPending(it)) }, ::discardPending)
 
     private fun snapshotCategory(id: String): CategorySnapshot? =
         categories.firstOrNull { it.id == id }?.let { CategorySnapshot(it.name, it.type) }
 
-    private fun submitPending(draft: Pending) {
+    private fun submitPending(draft: Pending): Entry =
         try {
             postPending(draft)
         } catch (error: ApiFailure) {
@@ -81,11 +84,11 @@ internal class LedgerRepository(context: Context) {
             saveQueue(queue.map { if (it.entry.id == draft.entry.id) upgraded else it })
             postPending(upgraded)
         }
-    }
 
-    private fun postPending(draft: Pending) {
-        try {
-            api.call("POST", "/transactions", draft.requestBody(), draft.key)
+    private fun postPending(draft: Pending): Entry {
+        return try {
+            val response = api.call("POST", "/transactions", draft.requestBody(), draft.key)
+            Entry.read(response.getJSONObject("data"))
         } catch (error: ApiFailure) {
             if (error.status != 409 || error.code != "ID_EXISTS") throw error
             val existing = try {
@@ -95,11 +98,13 @@ internal class LedgerRepository(context: Context) {
                 if (check.status == 404 && check.code == "NOT_FOUND") throw error
                 throw check
             }
-            if (existing.copy(version = 0) == draft.entry) return
+            val saved = existing.copy(version = 0, createdAt = draft.entry.createdAt)
+            if (saved == draft.entry) return existing
             if (!draft.recoverCategory || draft.categorySnapshot == null ||
-                existing.copy(version = 0, category = draft.entry.category) != draft.entry) throw error
+                saved.copy(category = draft.entry.category) != draft.entry) throw error
             loadCategories()
             if (snapshotCategory(existing.category) != draft.categorySnapshot) throw error
+            existing
         }
     }
 

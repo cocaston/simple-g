@@ -5,8 +5,11 @@ import org.json.JSONObject
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.text.NumberFormat
+import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.YearMonth
+import java.time.ZoneId
 import java.util.Locale
 
 internal val kinds = linkedMapOf("expense" to "支出", "income" to "收入", "refund" to "退款", "transfer" to "转账")
@@ -62,16 +65,25 @@ internal data class Entry(
     val category: String,
     val note: String,
     val version: Int = 0,
+    val createdAt: Instant? = null,
 ) {
     fun body() = json("id" to id, "date" to date.toString(), "kind" to kind, "cents" to cents, "category" to category, "note" to note)
+
+    fun timeOnDate(zone: ZoneId): LocalTime? = createdAt?.atZone(zone)?.takeIf { it.toLocalDate() == date }?.toLocalTime()
 
     companion object {
         fun read(data: JSONObject) = Entry(
             data.getString("id"), LocalDate.parse(data.getString("date")), data.getString("kind"),
             data.getLong("cents"), data.optString("category"), data.optString("note"), data.optInt("version"),
+            data.optString("createdAt").takeIf(String::isNotBlank)?.let { runCatching { Instant.parse(it) }.getOrNull() },
         )
     }
 }
+
+internal fun List<Entry>.inTimelineOrder(zone: ZoneId): List<Entry> = sortedWith(
+    compareByDescending<Entry> { it.date }.thenByDescending { it.timeOnDate(zone) }
+        .thenByDescending { it.createdAt }.thenByDescending { it.id },
+)
 
 internal data class CategorySnapshot(val name: String, val type: String) {
     fun body() = json("name" to name, "type" to type)
@@ -83,7 +95,9 @@ internal data class Pending(
     val categorySnapshot: CategorySnapshot? = null,
     val recoverCategory: Boolean = false,
 ) {
-    fun body() = json("entry" to entry.body(), "key" to key).apply {
+    fun body() = json("entry" to entry.body().apply {
+        entry.createdAt?.let { put("createdAt", it.toString()) }
+    }, "key" to key).apply {
         if (recoverCategory) put("recoverCategory", true)
         categorySnapshot?.let { put("categorySnapshot", it.body()) }
     }
@@ -118,6 +132,10 @@ internal data class Session(
 internal data class LedgerQuery(val month: YearMonth, val kind: String = "", val category: String = "", val search: String = "",
     val day: LocalDate? = null,
 ) {
+    fun matches(entry: Entry): Boolean = YearMonth.from(entry.date) == month && (day == null || day == entry.date) &&
+        (kind.isBlank() || kind == entry.kind) && (category.isBlank() || category == entry.category) &&
+        entry.note.contains(search, ignoreCase = true)
+
     fun params() = linkedMapOf("start" to (day ?: month.atDay(1)).toString(), "end" to (day ?: month.atEndOfMonth()).toString(),
         "kind" to kind, "category" to category, "q" to search)
 }

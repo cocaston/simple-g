@@ -5,6 +5,9 @@ import java.text.Normalizer
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.temporal.TemporalAdjusters
+import java.util.UUID
+
+internal const val OTHER_CATEGORY = "其他"
 
 internal data class VoiceDraft(
     val source: String,
@@ -14,45 +17,76 @@ internal data class VoiceDraft(
     val category: String = "",
     val parent: String? = null,
     val note: String,
-    val issue: String? = null,
     val hasSeveralEntries: Boolean = false,
-)
+    val fallbackCategory: Category? = null,
+    val readyToSave: Boolean = false,
+) {
+    fun toEntry(id: String): Entry? = cents?.takeIf { readyToSave && (kind == "transfer" || category.isNotBlank()) }
+        ?.let { Entry(id, date, kind, it, category, note) }
+
+    fun withCategoryFallback(categories: List<Category>, preferredParent: String? = parent): VoiceDraft {
+        val group = preferredParent?.takeIf { it.length in 1..77 } ?: OTHER_CATEGORY
+        val type = VoiceDraftParser.categoryType(kind)
+        val existing = categories.firstOrNull {
+            it.type == type && it.parentName == group && it.childName == OTHER_CATEGORY
+        }
+        val name = "$group / $OTHER_CATEGORY".takeIf { it.length <= 80 } ?: "$group/$OTHER_CATEGORY"
+        val staged = fallbackCategory?.takeIf { it.version == 0 && it.name == name && it.type == type }
+        val fallback = existing ?: staged ?: Category(UUID.randomUUID().toString(), name, type, version = 0)
+        return copy(category = fallback.id, parent = preferredParent, fallbackCategory = fallback)
+    }
+}
 
 internal object VoiceDraftParser {
     private const val CN_DIGITS = "零〇一二两三四五六七八九"
     private const val NUMERALS = "0-9零〇一二两三四五六七八九十百千万亿"
-    private const val NUMBER = "[$NUMERALS]+(?:[.点][0-9$CN_DIGITS]+)?"
+    private const val INTEGER = "[$NUMERALS]+"
+    private const val NUMBER = "$INTEGER(?:[.点][0-9$CN_DIGITS]+)?"
+    private const val CHANGE = "(?:$NUMBER[角毛](?:${NUMBER}分)?|${NUMBER}分)钱?"
+    private const val AMOUNT_END = "(?=(?:左右|整|吧)?(?:[,。;、!?]|又|再|$))"
+    private const val MONEY_VERB = "(?:花了?|支出|实付|付了|收到|收入|退款|退了|到了|一共|总共|合计|总额|转了)"
     private val digits = mapOf('零' to 0, '〇' to 0, '一' to 1, '二' to 2, '两' to 2, '三' to 3,
         '四' to 4, '五' to 5, '六' to 6, '七' to 7, '八' to 8, '九' to 9)
     private val units = mapOf('十' to 10, '百' to 100, '千' to 1000)
     private val datePattern = Regex(
         """(?:\d{4}年)?[$NUMERALS]{1,3}月[$NUMERALS]{1,3}[号日]|\d{4}-\d{1,2}-\d{1,2}|上(?:周|星期)[一二三四五六日天]|前天|昨天|昨晚|今天|今早|今晚"""
     )
-    private val yuan = Regex("""¥($NUMBER)|($NUMBER)(?:元|块钱?)(?:([0-9$CN_DIGITS])(?:角|毛)?(?:([0-9$CN_DIGITS])分)?)?""")
-    private val bare = Regex("""$NUMBER(?=(?:左右|整|吧)?(?:[，,。；;、！？!?]|又|再|$))""")
-    private val moneyLead = Regex("""(?:花了?|支出|实付|付了|收到|收入|退款|退了|到了|一共|总共|合计|总额|转了)($NUMBER)""")
+    private val yuan = Regex("""¥?($NUMBER)(?:元|块钱?)(?:($CHANGE)|([0-9$CN_DIGITS])(?![$NUMERALS.点角毛分]))?|¥($NUMBER)(?![$NUMERALS.点角毛分])""")
+    private val bareBlockTail = Regex("^(?:[\\s,。;、!?]|$|左右|整|吧|又|再|然后|[买购吃喝坐打给转])")
+    private val change = Regex("(?<![$NUMERALS.点])¥?$CHANGE$AMOUNT_END")
+    private val changeUnit = Regex("($NUMBER)([角毛分])")
+    private val bare = Regex("$NUMBER$AMOUNT_END")
+    private val modelPrefix = Regex("[A-Za-z][A-Za-z0-9._+#-]*$|型号$")
+    private val moneyLead = Regex("$MONEY_VERB($NUMBER)")
+    private val moneyBefore = Regex("$MONEY_VERB$")
     private val totalWords = Regex("一共|总共|合计|总额|实付")
     private val explicitSeveral = Regex("[两二三四五六七八九十2-9]笔")
     private val perUnit = Regex("每[杯份件个张人斤]|单价")
+    private val uncertainPayment = Regex("(?:^|[,。;、])(?:明天|后天|下周)|没(?:有)?(?:花|付|买|收到)|未支付|多少钱|要不要|吗[?。]?$|[?]$")
     private val noteSeparators = Regex("[,。;、!?\\r\\n]+")
     private val noteIntro = Regex("^(?:(?:(?:帮我|给我)?记(?:一笔|一下|个账)|刚才|刚刚|早上|上午|中午|下午|晚上|收到|收了|买了)[\\s:]*)+")
     private val noteAmountPrefix = Regex(
         "(?:(?:一共|总共|合计|总额|每[杯份件个张人斤]|单价|人民币|" +
             "(?:平台|商家)?(?:给我)?(?:退款|退了|退回|退给我)|" +
-            "(?:后来|然后|最后)?(?:刷卡|扫码)?(?:花费了?|花了|支付了?|付了|实付|收到|转了))[:\\s]*)+[-−负]?$"
+            "(?:后来|然后|最后)?(?:刷卡|扫码)?(?:花费了?|花了|用了|支付了?|付了|实付|收到|转了))[:\\s]*)+[-−负]?$"
     )
     private val noteAmountSuffix = Regex("^(?:左右|整|吧)")
+    private val publicTransport = listOf("公交", "公交车", "地铁", "高铁", "动车", "火车")
+    private val transitStations = Regex("(?:公交车?|地铁|高铁|动车|火车)站")
     private val aliases = mapOf(
         "food" to listOf("早饭", "早餐", "午饭", "午餐", "晚饭", "晚餐", "吃饭", "聚餐", "堂食", "外卖"),
         "drink" to listOf("奶茶", "咖啡", "饮料"), "snack" to listOf("零食", "薯片"),
-        "bus" to listOf("公交", "地铁", "公交车"), "taxi" to listOf("打车", "出租车", "网约车", "滴滴"),
+        "bus" to publicTransport, "taxi" to listOf("打车", "出租车", "网约车", "滴滴"),
         "grocery" to listOf("日用品", "纸巾", "洗衣液"), "clothes" to listOf("衣服", "鞋子"),
         "house" to listOf("房租", "水费", "电费"), "fun" to listOf("电影", "娱乐"),
         "health" to listOf("看病", "挂号", "买药"), "salary" to listOf("工资", "薪水"),
         "bonus" to listOf("奖金", "年终奖"), "parttime" to listOf("兼职", "稿费"),
     )
+    private val parentAliases = mapOf(
+        "交通" to publicTransport + listOf("机票", "停车", "过路费"),
+    )
 
-    private data class Amount(val range: IntRange, val cents: Long?, val total: Boolean)
+    private data class Amount(val range: IntRange, val cents: Long?, val total: Boolean, val hasCurrency: Boolean)
 
     fun parse(source: String, today: LocalDate, selectedDay: LocalDate?, categories: List<Category>): VoiceDraft {
         val normalized = Normalizer.normalize(source, Normalizer.Form.NFKC)
@@ -67,28 +101,44 @@ internal object VoiceDraftParser {
             (totals.size != 1 || !perUnit.containsMatchIn(text) ||
                 categories.count { category -> aliases[category.id].orEmpty().any(text::contains) } > 1))
         val amount = if (hasMultiple) null else when {
-            totals.size == 1 -> totals.single().cents
+            totals.size == 1 -> totals.single()
             perUnit.containsMatchIn(text) -> null
-            else -> amounts.singleOrNull()?.cents
+            else -> amounts.singleOrNull()
         }
         val date = dates.singleOrNull()?.let { dateOf(it.value, today) }
-        val kind = explicitKind(text) ?: "expense"
-        val selected = matchedCategory(text, kind, categories)
+        val explicitKind = explicitKind(text)
+        val kind = explicitKind ?: "expense"
+        val matched = matchedCategory(text, kind, categories)
+        val selected = matched?.takeIf { it.childName.isNotBlank() }
         val parent = if (kind != "transfer" && selected == null) {
-            categories.filter { it.type == categoryType(kind) }.map(Category::parentName).distinct()
-                .singleOrNull { it.isNotBlank() && text.contains(it) }
+            val parents = categories.filter { it.type == categoryType(kind) }
+                .map(Category::parentName).distinct().filter(::isSpecificParent)
+            matched?.parentName ?: parents.singleOrNull(text::contains)
+                ?: parents.singleOrNull { parentAliases[it].orEmpty().any(text::contains) }
         } else null
-        return VoiceDraft(source, kind, amount, date ?: selectedDay ?: today,
+        val draft = VoiceDraft(source, kind, amount?.cents, date ?: selectedDay ?: today,
             selected?.id.orEmpty(), parent, activityNote(normalized, text, dates, amounts, categories),
-            issue = when {
-                hasMultiple -> "听到多个金额。请在原文里保留要记的一笔。"
-                amount == null -> "请核对并填写金额。"
-                dates.isNotEmpty() && date == null -> "原文日期需要核对，请确认记账日期。"
-                parent != null -> "请在「$parent」下选择子类。"
-                else -> null
-            },
             hasSeveralEntries = hasMultiple,
+            readyToSave = amount?.cents != null && (dates.isEmpty() || date != null) &&
+                (amount.hasCurrency || explicitKind != null || selected != null) && !uncertainPayment.containsMatchIn(text),
         )
+        return if (kind != "transfer" && !hasMultiple && selected == null) draft.withCategoryFallback(categories) else draft
+    }
+
+    fun categoryChoices(draft: VoiceDraft, categories: List<Category>): List<Category> {
+        if (draft.fallbackCategory == null) return emptyList()
+        val type = categoryType(draft.kind)
+        val text = Normalizer.normalize(draft.source, Normalizer.Form.NFKC).filterNot(Char::isWhitespace)
+        val eligible = categories.filter { it.type == type && (draft.parent == null || it.parentName == draft.parent) }
+        val leaves = eligible.filter {
+            it.childName.isNotBlank() && it.childName != OTHER_CATEGORY && categoryMatchLength(it, text) != null
+        }
+        val groups = if (draft.parent == null) {
+            eligible.map(Category::parentName).distinct().filter { name ->
+                isSpecificParent(name) && (text.contains(name) || parentAliases[name].orEmpty().any(text::contains))
+            }
+        } else emptyList()
+        return (leaves + groups.map { Category("", "$it / $OTHER_CATEGORY", type, version = 0) }).take(36)
     }
 
     private fun activityNote(
@@ -135,40 +185,67 @@ internal object VoiceDraftParser {
 
     fun categoryType(kind: String) = if (kind == "income") "income" else "expense"
 
+    private fun isSpecificParent(name: String): Boolean =
+        name.isNotBlank() && name !in listOf(OTHER_CATEGORY, "其他收入", "其他支出")
+
+    private fun categoryMatchLength(category: Category, text: String): Int? {
+        val exact = category.childName.ifBlank { category.name }
+        val aliasKey = when {
+            category.parentName == "交通" && exact == "公共交通" -> "bus"
+            category.parentName == "交通" && exact == "打车" -> "taxi"
+            else -> category.id
+        }
+        val matchText = if (aliasKey == "bus") transitStations.replace(text, " ") else text
+        return (listOf(exact) + aliases[aliasKey].orEmpty()).filter { it.length >= 2 && matchText.contains(it) }
+            .maxOfOrNull(String::length)
+    }
+
     private fun matchedCategory(text: String, kind: String, categories: List<Category>): Category? {
         if (kind == "transfer") return null
         val groupsWithChildren = categories.filter { it.type == categoryType(kind) && it.childName.isNotEmpty() }
             .map(Category::parentName).toSet()
         val scored = categories.filter { it.type == categoryType(kind) }.mapNotNull { c ->
-            if (c.childName.isEmpty() && c.name in groupsWithChildren) return@mapNotNull null
-            val exact = c.childName.ifBlank { c.name }
-            val length = (listOf(exact) + aliases[c.id].orEmpty()).filter { it.length >= 2 && text.contains(it) }
-                .maxOfOrNull(String::length)
-            length?.let { c to it }
+            if (c.childName == OTHER_CATEGORY) return@mapNotNull null
+            if (c.childName.isEmpty() && (!isSpecificParent(c.parentName) || c.parentName in groupsWithChildren)) {
+                return@mapNotNull null
+            }
+            categoryMatchLength(c, text)?.let { c to it }
         }
-        val best = scored.maxOfOrNull { it.second } ?: return null
-        return scored.filter { it.second == best }.singleOrNull()?.first
+        val leaves = scored.filter { it.first.childName.isNotEmpty() }
+        val candidates = leaves.ifEmpty { scored }
+        val best = candidates.maxOfOrNull { it.second } ?: return null
+        return candidates.filter { it.second == best }.singleOrNull()?.first
     }
 
     private fun findAmounts(text: String): List<Amount> {
         val matches = mutableListOf<Amount>()
-        fun add(range: IntRange, value: BigDecimal?) {
+        fun add(range: IntRange, value: BigDecimal?, hasCurrency: Boolean = false) {
             if (matches.any { it.range.first <= range.last && range.first <= it.range.last }) return
             val start = (range.first - 6).coerceAtLeast(0)
             val before = text.substring(start, range.first).trimEnd()
             val nonNegative = before.lastOrNull()?.let { it !in "-−负" } ?: true
             val cents = value?.takeIf { nonNegative }
                 ?.let { runCatching { parseAmount(it.stripTrailingZeros().toPlainString()) }.getOrNull() }
-            matches += Amount(range, cents, totalWords.findAll(before).lastOrNull()?.range?.last == before.lastIndex)
+            matches += Amount(range, cents, totalWords.findAll(before).lastOrNull()?.range?.last == before.lastIndex, hasCurrency)
         }
         yuan.findAll(text).forEach { match ->
-            val fraction = match.groupValues[3].firstOrNull()?.let(::digit)
-            val subfraction = match.groupValues[4].firstOrNull()?.let(::digit) ?: 0
-            val value = number(match.groupValues[1].ifEmpty { match.groupValues[2] })
-            add(match.range, if (fraction == null) value else value?.takeIf { it.scale() <= 0 }
-                ?.add(BigDecimal.valueOf((fraction * 10 + subfraction).toLong(), 2)))
+            // “三块蛋糕” contains an item count, even if the sentence mentions buying it.
+            val hasCurrency = !match.value.endsWith("块") || bareBlockTail.containsMatchIn(text.substring(match.range.last + 1))
+            add(match.range, if (hasCurrency) yuanValue(match) else null, hasCurrency)
         }
-        bare.findAll(text).forEach { add(it.range, number(it.value)) }
+        change.findAll(text).forEach { match ->
+            val before = text.substring(0, match.range.first).trimEnd()
+            if (before.isEmpty() || moneyBefore.containsMatchIn(before) || match.value.startsWith('¥') ||
+                match.value.endsWith("钱") || match.value.any { it == '角' || it == '毛' }) {
+                add(match.range, changeValue(match.value), hasCurrency = true)
+            }
+        }
+        bare.findAll(text).forEach { match ->
+            // A trailing number can be part of a product name, such as iPhone 15.
+            if (!modelPrefix.containsMatchIn(text.substring(0, match.range.first).trimEnd())) {
+                add(match.range, number(match.value))
+            }
+        }
         moneyLead.findAll(text).forEach { match ->
             val value = requireNotNull(match.groups[1])
             // An unfinished currency phrase can be a transcription error.
@@ -177,6 +254,26 @@ internal object VoiceDraftParser {
             }
         }
         return matches
+    }
+
+    private fun yuanValue(match: MatchResult): BigDecimal? {
+        val (whole, change, spoken, prefixed) = match.destructured
+        val value = number(whole.ifEmpty { prefixed }) ?: return null
+        if (change.isEmpty() && spoken.isEmpty()) return value
+        if (value.scale() > 0) return null
+        val fraction = if (change.isNotEmpty()) changeValue(change)
+        else digit(spoken.single())?.let { BigDecimal.valueOf(it.toLong(), 1) }
+        return fraction?.add(value)
+    }
+
+    private fun changeValue(text: String): BigDecimal? {
+        var value = BigDecimal.ZERO
+        for (match in changeUnit.findAll(text)) {
+            val (amount, unit) = match.destructured
+            val unitValue = number(amount) ?: return null
+            value += unitValue.movePointLeft(if (unit == "分") 2 else 1)
+        }
+        return value
     }
 
     private fun digit(ch: Char): Int? = ch.digitToIntOrNull() ?: digits[ch]

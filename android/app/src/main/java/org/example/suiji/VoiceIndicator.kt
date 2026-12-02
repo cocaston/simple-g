@@ -12,7 +12,7 @@ import kotlin.math.sin
 internal class VoiceIndicator(private val host: FrameLayout) {
     private val context = host.context
     private val title = context.label("正在准备录音…", 18f, Palette.paper, true).apply { gravity = Gravity.CENTER }
-    private val hint = context.label("松开后确认文字", 13f, Palette.onDark).apply { gravity = Gravity.CENTER }
+    private val hint = context.label("松开开始识别", 13f, Palette.onDark).apply { gravity = Gravity.CENTER }
     private val bars = mutableListOf<View>()
     private val waveform = context.row().apply {
         gravity = Gravity.CENTER
@@ -67,17 +67,10 @@ internal class VoiceIndicator(private val host: FrameLayout) {
         if (!animator.isRunning) update(0f)
     }
 
-    fun finishing() {
-        animator.cancel()
-        title.text = "正在转写…"
-        hint.text = "在本机处理"
-        update(0f)
-    }
-
     fun failed() {
         animator.cancel()
         title.text = "录音未开始"
-        hint.text = "松开后可编辑文字"
+        hint.text = "松开结束录音"
     }
 
     fun hide() {

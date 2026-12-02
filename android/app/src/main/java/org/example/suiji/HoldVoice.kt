@@ -11,6 +11,7 @@ internal class HoldVoice(
     private val activity: Activity,
     private val host: FrameLayout,
     private val worker: Executor,
+    private val onReleased: () -> Unit,
     private val onComplete: (Result<String>) -> Unit,
 ) {
     private class Capture(val indicator: VoiceIndicator, val anchor: View) {
@@ -63,7 +64,8 @@ internal class HoldVoice(
     fun release(anchor: View) {
         val current = capture ?: return
         if (current.anchor !== anchor || !current.listening.getAndSet(false)) return
-        current.indicator.finishing()
+        current.indicator.hide()
+        onReleased()
         if (current.result != null) complete(current)
     }
 
@@ -83,7 +85,6 @@ internal class HoldVoice(
     }
 
     fun releaseModel() {
-        cancel()
         worker.execute {
             model?.release()
             model = null

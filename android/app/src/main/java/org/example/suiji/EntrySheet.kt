@@ -28,10 +28,8 @@ internal class EntrySheet(
     private val existing: Entry?,
     private val categories: List<Category>,
     initialDate: LocalDate,
-    private val voiceDraft: VoiceDraft?,
     private val commit: (Entry, (String?) -> Unit) -> Unit,
     private val delete: (() -> Unit)?,
-    editSource: (() -> Unit)?,
 ) {
     val dialog = Dialog(context)
     private val body = context.column()
@@ -42,12 +40,12 @@ internal class EntrySheet(
     private val dateLabel = detailLabel()
     private val noteLabel = detailLabel()
     private lateinit var saveKey: TextView
-    private var kind = existing?.kind ?: voiceDraft?.kind ?: "expense"
-    private var category = (existing?.category ?: voiceDraft?.category).orEmpty()
-    private var activeGroup = categories.find { it.id == category }?.parentName ?: voiceDraft?.parent
-    private var date = existing?.date ?: voiceDraft?.date ?: initialDate
-    private var amount = (existing?.cents ?: voiceDraft?.cents)?.let(::amountText).orEmpty()
-    private var note = (existing?.note ?: voiceDraft?.note).orEmpty()
+    private var kind = existing?.kind ?: "expense"
+    private var category = existing?.category.orEmpty()
+    private var activeGroup = categories.find { it.id == category }?.parentName
+    private var date = existing?.date ?: initialDate
+    private var amount = existing?.cents?.let(::amountText).orEmpty()
+    private var note = existing?.note.orEmpty()
     private var saving = false
 
     init {
@@ -56,16 +54,10 @@ internal class EntrySheet(
             setPadding(context.dp(14), context.dp(6), context.dp(14), context.dp(12))
         }
         val header = context.row()
-        val title = when {
-            existing != null -> "修改账目"
-            voiceDraft != null -> "语音草稿"
-            else -> "记一笔"
-        }
+        val title = if (existing == null) "记一笔" else "修改账目"
         header.addView(context.label(title, 22f, Palette.ink, true).asHeading(),
             LinearLayout.LayoutParams(0, -2, 1f))
-        if (delete != null) header.addView(context.button("删除") { if (!saving) delete.invoke() },
-            LinearLayout.LayoutParams(-2, -2).apply { marginEnd = context.dp(7) })
-        if (editSource != null) header.addView(context.button("查看原文") { if (!saving) editSource() },
+        if (delete != null) header.addView(context.iconAction(LedgerIcon.TRASH, "删除账目", false) { if (!saving) delete.invoke() },
             LinearLayout.LayoutParams(-2, -2).apply { marginEnd = context.dp(7) })
         header.addView(context.iconAction(LedgerIcon.CLOSE, "关闭记账", false) { if (!saving) dialog.dismiss() })
         body.addView(header)
@@ -93,7 +85,6 @@ internal class EntrySheet(
         errorText.visibility = View.GONE
         errorText.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
         errorText.setPadding(context.dp(4), context.dp(4), 0, 0)
-        voiceDraft?.issue?.let(::showError)
         body.addView(errorText)
         body.space(4)
         addKeypad()
@@ -262,7 +253,7 @@ internal class EntrySheet(
     private fun detail(icon: LedgerIcon, title: TextView, action: () -> Unit) = context.row().apply {
         minimumHeight = context.dp(48)
         setPadding(context.dp(9), 0, context.dp(9), 0)
-        background = context.actionSurface(Palette.paper, 12, Palette.line)
+        background = context.actionSurface(Palette.soft, 12)
         addView(IconView(context, icon, Palette.accent), LinearLayout.LayoutParams(context.dp(17), context.dp(17)))
         addView(title, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = context.dp(5) })
         asButton { if (!saving) action() }
@@ -310,7 +301,7 @@ internal class EntrySheet(
 
     private fun addKeypad() {
         val keys = listOf(listOf("1", "2", "3", "退格"), listOf("4", "5", "6", "清空"),
-            listOf("7", "8", "9", if (existing == null && voiceDraft == null) "再记一笔" else null),
+            listOf("7", "8", "9", if (existing == null) "再记一笔" else null),
             listOf(".", "0", "00", "保存"))
         keys.forEach { values ->
             val row = context.row()

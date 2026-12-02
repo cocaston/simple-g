@@ -6,7 +6,11 @@ import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.StateListDrawable
@@ -22,6 +26,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -35,9 +40,12 @@ import org.json.JSONObject
 import java.io.IOException
 import java.math.BigInteger
 import java.time.LocalDate
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.Executors
 import javax.net.ssl.SSLException
 
@@ -87,6 +95,7 @@ class MainActivity : Activity() {
     private var report: JSONObject? = null
     private var trendReport: JSONObject? = null
     private var entries = emptyList<Entry>()
+    private val expandedBillDays = mutableMapOf<LocalDate, Boolean>()
     private var entriesPage = 1
     private var hasMore = false
     private var ledgerLoaded = false
@@ -97,11 +106,22 @@ class MainActivity : Activity() {
     private var openedDialog: Dialog? = null
     private lateinit var holdVoice: HoldVoice
     private var voiceMode = false
+    private var voiceWork: VoiceWork? = null
+    private var voicePlaceholder: View? = null
     private var deferredVoiceRender = false
+    private var centeredNotice: TextView? = null
+    private lateinit var page: FrameLayout
     private lateinit var root: LinearLayout
 
     private enum class Tab(val title: String) {
         LEDGER("记录"), STATS("统计报表"), PROFILE("分类管理")
+    }
+
+    private class VoiceWork(val user: String, val query: LedgerQuery, val releasedAt: ZonedDateTime) {
+        val id = UUID.randomUUID().toString()
+        val date = query.day ?: releasedAt.toLocalDate()
+        var entry: Entry? = null
+        var category: CategorySnapshot? = null
     }
 
     private companion object {
@@ -120,8 +140,8 @@ class MainActivity : Activity() {
             view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
-        val page = FrameLayout(this).apply { addView(root, FrameLayout.LayoutParams(-1, -1)) }
-        holdVoice = HoldVoice(this, page, speechWorker, ::confirmVoice)
+        page = FrameLayout(this).apply { addView(root, FrameLayout.LayoutParams(-1, -1)) }
+        holdVoice = HoldVoice(this, page, speechWorker, ::startVoiceRecognition, ::finishVoiceRecognition)
         setContentView(page)
         renderLogin()
         perform({ repository.restore() }, success = { restored ->
@@ -145,6 +165,9 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         started = false
+        centeredNotice?.let(page::removeView)
+        centeredNotice = null
+        if (holdVoice.isHolding) holdVoice.cancel()
         holdVoice.releaseModel()
         refreshAfterVoice()
         if (registered) {
@@ -155,6 +178,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        holdVoice.cancel()
         holdVoice.releaseModel()
         speechWorker.shutdown()
         draftWorker.shutdown()
@@ -191,6 +215,7 @@ class MainActivity : Activity() {
                     error is Exception -> failure(error)
                     else -> success(result.getOrThrow())
                 }
+                saveRecognizedVoice()
                 if (refreshQueued && !busy) {
                     refreshQueued = false
                     if (account != null) refresh()
@@ -207,6 +232,32 @@ class MainActivity : Activity() {
 
     private fun message(text: String) {
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun centeredMessage(text: String) {
+        centeredNotice?.let(page::removeView)
+        val notice = label("", 14f, Palette.paper).apply {
+            background = rectangle(Palette.dark, 16)
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(11), dp(20), dp(11))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        page.addView(notice, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER).apply {
+            marginStart = dp(24)
+            marginEnd = dp(24)
+        })
+        centeredNotice = notice
+        notice.text = text
+        val timeout = if (Build.VERSION.SDK_INT >= 29) {
+            getSystemService(AccessibilityManager::class.java)
+                ?.getRecommendedTimeoutMillis(2000, AccessibilityManager.FLAG_CONTENT_TEXT) ?: 2000
+        } else 2000
+        page.postDelayed({
+            if (centeredNotice === notice) {
+                page.removeView(notice)
+                centeredNotice = null
+            }
+        }, timeout.toLong())
     }
 
     private fun hideKeyboard(view: View) {
@@ -290,8 +341,11 @@ class MainActivity : Activity() {
     }
 
     private fun clearPage() {
+        holdVoice.cancel()
         holdVoice.releaseModel()
         voiceMode = false
+        voiceWork = null
+        voicePlaceholder = null
         deferredVoiceRender = false
         query = LedgerQuery(YearMonth.now())
         tab = Tab.LEDGER
@@ -302,6 +356,7 @@ class MainActivity : Activity() {
         report = null
         trendReport = null
         entries = emptyList()
+        expandedBillDays.clear()
         pending = emptyList()
         categories = emptyList()
         entriesPage = 1
@@ -369,6 +424,7 @@ class MainActivity : Activity() {
             report = null
             trendReport = null
         }
+        if (value.day != query.day) value.day?.let(expandedBillDays::remove)
         query = value
         entries = emptyList()
         entriesPage = 1
@@ -393,11 +449,12 @@ class MainActivity : Activity() {
 
     private fun render(keepScroll: Boolean = false) {
         val current = account ?: return renderLogin()
-        if (holdVoice.active) {
+        if (holdVoice.isHolding) {
             deferredVoiceRender = true
             return
         }
         val offset = if (keepScroll) scroll?.scrollY ?: 0 else 0
+        voicePlaceholder = null
         root.removeAllViews()
         val home = tab == Tab.LEDGER
         val titleRow = row().apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
@@ -416,7 +473,9 @@ class MainActivity : Activity() {
             marginStart = dp(12)
         })
         if (home) {
-            titleRow.addView(iconAction(LedgerIcon.CHART, "统计") { openTab(Tab.STATS) })
+            titleRow.addView(iconAction(LedgerIcon.CHART, "统计") { openTab(Tab.STATS) }.apply {
+                background = actionSurface(Color.TRANSPARENT, 14)
+            })
         } else {
             titleRow.addView(iconAction(LedgerIcon.SYNC, "刷新", false) { refresh() })
         }
@@ -437,9 +496,10 @@ class MainActivity : Activity() {
                 setBackgroundColor(Palette.background)
                 setPadding(dp(16), dp(8), dp(16), dp(12))
             }
-            val search = if (query.kind.isEmpty() && query.category.isEmpty() && query.search.isEmpty()) "搜索" else "已筛选"
+            val filtered = query.kind.isNotEmpty() || query.category.isNotEmpty() || query.search.isNotEmpty()
+            val search = if (filtered) "已筛选" else "搜索"
             footer.addView(iconAction(LedgerIcon.SEARCH, search, visibleLabel = false) { filterDialog() }.apply {
-                background = actionSurface(Palette.paper, 28, if (search == "搜索") Palette.line else Palette.accent)
+                if (filtered) background = actionSurface(Palette.heroHighlight, 28)
             }, LinearLayout.LayoutParams(dp(52), dp(56)))
             footer.addView(recordActions(), LinearLayout.LayoutParams(0, dp(56), 1f).apply { marginStart = dp(8) })
             root.addView(footer)
@@ -460,7 +520,12 @@ class MainActivity : Activity() {
             addView(label(labelText, 17f, Palette.paper, true).apply { gravity = Gravity.CENTER },
                 LinearLayout.LayoutParams(0, -2, 1f))
             contentDescription = labelText
-            if (voiceMode) wireHoldToRecord(this) else asButton { entryDialog() }
+            if (!voiceMode) asButton { entryDialog() }
+            else if (voiceWork == null) wireHoldToRecord(this)
+            else {
+                isEnabled = false
+                alpha = .65f
+            }
         }
         addView(record, LinearLayout.LayoutParams(0, -1, 1f))
         val icon = if (voiceMode) LedgerIcon.KEYBOARD else LedgerIcon.VOICE
@@ -470,7 +535,10 @@ class MainActivity : Activity() {
             deferredVoiceRender = false
             if (voiceMode) {
                 prepareOfflineModel()
-            } else holdVoice.releaseModel()
+            } else {
+                if (holdVoice.isHolding) holdVoice.cancel()
+                holdVoice.releaseModel()
+            }
             render(keepScroll = true)
         }.apply {
             background = actionSurface(Palette.heroHighlight, 19)
@@ -479,7 +547,7 @@ class MainActivity : Activity() {
 
     private fun beginVoice(anchor: View): Boolean {
         if (!started || isFinishing || isDestroyed || account == null || !voiceMode ||
-            holdVoice.active || openedDialog?.isShowing == true) return false
+            holdVoice.active || voiceWork != null || openedDialog?.isShowing == true) return false
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MICROPHONE)
             return false
@@ -530,78 +598,92 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun confirmVoice(result: Result<String>) {
-        if (!started || isFinishing || isDestroyed || account == null || !voiceMode) return
-        refreshAfterVoice()
-        val text = result.getOrDefault("")
-        val hint = when {
-            text.isNotBlank() -> null
-            result.exceptionOrNull() is SecurityException -> "麦克风权限不可用，可以直接输入。"
-            result.isFailure -> "本机录音未能完成，可以直接输入。"
-            else -> "没有听清，可以直接输入。"
-        }
-        editVoiceText(text, hint, ::openVoiceDraft)
-    }
-
-    private fun editVoiceText(text: String, hint: String?, onConfirm: (String) -> Unit) {
-        val form = formBody().apply { isFocusableInTouchMode = true }
-        val input = field("输入或修改识别文字").apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            isSingleLine = false
-            gravity = Gravity.TOP or Gravity.START
-            minLines = 3
-            maxLines = 6
-            setText(text)
-            setSelection(length())
-        }
-        if (hint != null) {
-            form.addView(label(hint, 13f, Palette.muted))
-            form.space(8)
-        }
-        form.addView(input)
-        val dialog = AlertDialog.Builder(this).setTitle("确认语音内容").setView(formScroll(form))
-            .setNegativeButton("取消", null).setPositiveButton("确认", null).create()
-        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
-        if (openedDialog?.isShowing == true) dialog.show() else showDialog(dialog)
-        form.requestFocus()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val draft = input.text.toString().trim()
-            if (draft.isEmpty()) {
-                input.error = "请输入记账内容"
-                return@setOnClickListener
-            }
-            hideKeyboard(input)
-            dialog.dismiss()
-            onConfirm(draft)
-        }
-    }
-
-    private fun openVoiceDraft(text: String) {
+    private fun startVoiceRecognition() {
         val current = account ?: return
+        val work = VoiceWork(current.userId, query, ZonedDateTime.now())
+        voiceWork = work
+        deferredVoiceRender = false
+        expandedBillDays[work.date] = true
+        render(keepScroll = true)
+        voicePlaceholder?.let { row ->
+            row.post { row.requestRectangleOnScreen(Rect(0, 0, row.width, row.height), false) }
+        }
+    }
+
+    private fun finishVoiceRecognition(result: Result<String>) {
+        val work = voiceWork ?: return
+        if (isFinishing || isDestroyed || account?.userId != work.user) return
+        val text = result.getOrDefault("")
+        if (text.isBlank()) {
+            discardVoice(work, "啊哦，什么也没听到。")
+            return
+        }
         val snapshot = categories.toList()
-        val draft = VoiceDraftParser.parse(text, LocalDate.now(), query.day, snapshot)
-        if (draft.hasSeveralEntries) {
-            editVoiceText(text, draft.issue, ::openVoiceDraft)
+        val draft = VoiceDraftParser.parse(text, work.releasedAt.toLocalDate(), work.query.day, snapshot)
+        if (!draft.readyToSave) {
+            discardVoice(work, if (draft.hasSeveralEntries) "听到多个金额，请每次说一笔。" else "没有识别到可记账的信息。")
             return
         }
-        if (!ledgerModel.installed || !ledgerModel.needsCategory(draft)) {
-            entryDialog(voiceDraft = draft)
+        val choices = if (ledgerModel.installed) VoiceDraftParser.categoryChoices(draft, snapshot) else emptyList()
+        if (choices.isEmpty()) {
+            acceptVoiceDraft(work, draft, snapshot)
+        } else draftWorker.execute {
+            val enhanced = runCatching { ledgerModel.supplement(draft, snapshot, choices) }.getOrDefault(draft)
+            runOnUiThread { acceptVoiceDraft(work, enhanced, snapshot) }
+        }
+    }
+
+    private fun acceptVoiceDraft(work: VoiceWork, draft: VoiceDraft, snapshot: List<Category>) {
+        if (isFinishing || isDestroyed || voiceWork !== work || account?.userId != work.user) return
+        val resolved = if (draft.fallbackCategory == null) draft else draft.withCategoryFallback(categories)
+        val entry = resolved.toEntry(work.id)
+        if (entry == null) {
+            discardVoice(work, "没有识别到可记账的信息。")
             return
         }
-        val loading = AlertDialog.Builder(this).setTitle("正在提取账目")
-            .setMessage("手机正在使用离线模型生成草稿。")
-            .setNegativeButton("取消", null)
-            .setPositiveButton("使用规则草稿") { _, _ -> entryDialog(voiceDraft = draft) }.create()
-        showDialog(loading)
-        draftWorker.execute {
-            val enhanced = runCatching { ledgerModel.supplement(draft, snapshot) }.getOrDefault(draft)
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed && loading.isShowing && account?.userId == current.userId) {
-                    loading.dismiss()
-                    entryDialog(voiceDraft = enhanced)
-                }
+        work.entry = entry.copy(createdAt = work.releasedAt.toInstant())
+        val category = resolved.fallbackCategory ?: categories.firstOrNull { it.id == entry.category }
+            ?: snapshot.firstOrNull { it.id == entry.category }
+        work.category = category?.let { CategorySnapshot(it.name, it.type) }
+        saveRecognizedVoice()
+    }
+
+    private fun discardVoice(work: VoiceWork, notice: String) {
+        if (voiceWork !== work) return
+        voiceWork = null
+        render(keepScroll = true)
+        if (started) centeredMessage(notice)
+    }
+
+    private fun saveRecognizedVoice() {
+        if (busy || isFinishing || isDestroyed) return
+        val work = voiceWork ?: return
+        val entry = work.entry ?: return
+        if (account?.userId != work.user) return
+        perform({ repository.saveNew(entry, work.category) { item -> runOnUiThread { showQueuedVoice(work, item) } } }, success = { result ->
+            result.entry?.takeIf(query::matches)?.let { saved ->
+                entries = listOf(saved) + entries.filterNot { it.id == saved.id }
+            }
+            if (started && !query.matches(entry)) message(result.message)
+            render(keepScroll = true)
+            refresh()
+        }, failure = { discardVoice(work, explain(it)) })
+    }
+
+    private fun showQueuedVoice(work: VoiceWork, item: Pending) {
+        if (isFinishing || isDestroyed || voiceWork !== work || account?.userId != work.user) return
+        voiceWork = null
+        pending = pending + item
+        if (tab == Tab.LEDGER && query == work.query) {
+            val date = item.entry.date
+            val month = YearMonth.from(date)
+            expandedBillDays[date] = true
+            if (query.month != month || query.day != null && query.day != date) {
+                showLedgerQuery(query.copy(month = month, day = query.day?.let { date }))
+                return
             }
         }
+        render(keepScroll = true)
     }
 
     private fun prepareOfflineModel() {
@@ -662,7 +744,7 @@ class MainActivity : Activity() {
         fun update(statusOverride: String? = null) {
             status.text = statusOverride ?: when {
                 !ledgerModel.supported -> "此设备使用本机规则提取账目。"
-                ledgerModel.installed -> "Qwen2.5-0.5B 已就绪，语音草稿可离线使用模型。"
+                ledgerModel.installed -> "Qwen2.5-0.5B 已就绪，可离线推荐分类。"
                 modelDownloading && modelDownloadProgress == 100 -> "正在校验模型…"
                 modelDownloading -> "正在下载 · $modelDownloadProgress%"
                 ledgerModel.automaticNetwork() == null -> "约 429 MB，将在可用的非计费网络上自动下载。"
@@ -690,7 +772,7 @@ class MainActivity : Activity() {
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
-        if (holdVoice.active) {
+        if (holdVoice.isHolding) {
             holdVoice.cancel()
             refreshAfterVoice()
         } else if (account != null && tab != Tab.LEDGER) openTab(Tab.LEDGER)
@@ -698,7 +780,7 @@ class MainActivity : Activity() {
     }
 
     private fun openTab(next: Tab) {
-        holdVoice.cancel()
+        if (holdVoice.isHolding) holdVoice.cancel()
         deferredVoiceRender = false
         tab = next
         render()
@@ -732,7 +814,7 @@ class MainActivity : Activity() {
         fun shortcut(parent: LinearLayout, icon: LedgerIcon, title: String, action: () -> Unit) {
             val tile = column().apply {
                 gravity = Gravity.CENTER
-                background = actionSurface(Palette.paper, 16, Palette.line)
+                background = actionSurface(Palette.paper, 16)
                 addView(IconView(context, icon, Palette.accent), LinearLayout.LayoutParams(dp(23), dp(23)))
                 space(6)
                 addView(label(title, 13f, Palette.ink, true), LinearLayout.LayoutParams(-2, -2))
@@ -820,8 +902,7 @@ class MainActivity : Activity() {
         gravity = Gravity.CENTER
         minimumHeight = dp(48)
         setPadding(dp(12), 0, dp(12), 0)
-        background = actionSurface(if (onHero) Palette.heroHighlight else Palette.paper, 12,
-            if (onHero) null else Palette.line)
+        background = actionSurface(if (onHero) Palette.heroHighlight else Palette.light, 12)
         addView(IconView(context, LedgerIcon.CALENDAR, textColor), LinearLayout.LayoutParams(dp(17), dp(17)))
         addView(label(monthText, 15f, textColor, true), LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
         addView(IconView(context, LedgerIcon.DOWN, textColor), LinearLayout.LayoutParams(dp(15), dp(15)).apply {
@@ -904,10 +985,12 @@ class MainActivity : Activity() {
             body.space(8)
         }
         val selectedDay = query.day
-        val title = if (selectedDay == null) "账目明细" else "${selectedDay.monthValue}月${selectedDay.dayOfMonth}日明细"
-        body.addView(label(title, 20f, Palette.ink, true).asHeading())
+        body.addView(label("帐单", 20f, Palette.ink, true).asHeading())
         body.space(12)
-        if (entries.isEmpty()) body.addView(card().apply {
+        val work = voiceWork?.takeIf { it.query == query }
+        val waiting = pending.filter { query.matches(it.entry) }.associateBy { it.entry.id }
+        val visible = (entries + waiting.values.map(Pending::entry)).distinctBy(Entry::id)
+        if (visible.isEmpty() && work == null) body.addView(card().apply {
             gravity = Gravity.CENTER
             space(8)
             val filtered = query.kind.isNotBlank() || query.category.isNotBlank() || query.search.isNotBlank()
@@ -933,11 +1016,52 @@ class MainActivity : Activity() {
             }
         })
         val today = LocalDate.now()
+        val zone = ZoneId.systemDefault()
         val dateFormat = DateTimeFormatter.ofPattern("M月d日 EEEE", Locale.SIMPLIFIED_CHINESE)
+        val timeFormat = DateTimeFormatter.ofPattern("HH:mm", Locale.SIMPLIFIED_CHINESE)
         val narrowed = query.kind.isNotBlank() || query.category.isNotBlank() || query.search.isNotBlank()
-        entries.groupBy(Entry::date).forEach { (date, group) ->
+        val groups = visible.inTimelineOrder(zone).groupBy(Entry::date).toMutableMap()
+        val voiceDate = work?.date?.takeIf { YearMonth.from(it) == query.month }
+        if (voiceDate != null) groups.putIfAbsent(voiceDate, emptyList())
+        if (work != null && voiceDate == null) body.addView(recognitionRow(work.releasedAt.format(timeFormat), true))
+        groups.toSortedMap(reverseOrder()).forEach { (date, group) ->
             val prefix = when (date) { today -> "今天 · "; today.minusDays(1) -> "昨天 · "; else -> "" }
-            body.addView(label(prefix + date.format(dateFormat), 14f, Palette.ink, true).asHeading())
+            val title = prefix + date.format(dateFormat)
+            val details = column().apply {
+                space(6)
+                val recognizing = work != null && voiceDate == date
+                if (recognizing) {
+                    val time = work.releasedAt.takeIf { it.toLocalDate() == date }?.format(timeFormat)
+                    addView(recognitionRow(time, group.isEmpty()))
+                }
+                group.forEachIndexed { index, entry ->
+                    val time = entry.timeOnDate(zone)?.format(timeFormat)
+                    val queued = waiting[entry.id]?.takeIf { entry.version == 0 }
+                    addView(timelineRow(entryRow(entry, time, queued), time, !recognizing && index == 0, index == group.lastIndex))
+                }
+            }
+            val arrow = IconView(this, LedgerIcon.DOWN, Palette.muted)
+            val header = row().apply {
+                minimumHeight = dp(48)
+                setPadding(dp(4), 0, dp(8), 0)
+                background = actionSurface(Palette.background, 12)
+                if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+                addView(label(title, 14f, Palette.ink, true), LinearLayout.LayoutParams(0, -2, 1f))
+                addView(arrow, LinearLayout.LayoutParams(dp(20), dp(20)))
+            }
+            var expanded = expandedBillDays[date] ?: (date == today || date == selectedDay)
+            fun updateDay() {
+                details.visibility = if (expanded) View.VISIBLE else View.GONE
+                arrow.rotation = if (expanded) 180f else 0f
+                header.contentDescription = "$title，${if (expanded) "折叠帐单" else "展开帐单"}"
+            }
+            header.asButton {
+                expanded = !expanded
+                expandedBillDays[date] = expanded
+                updateDay()
+            }
+            updateDay()
+            body.addView(header)
             if (!narrowed) dayTotals[date.toString()]?.let { day ->
                 val figures = row()
                 listOf("支" to "expense", "收" to "income").forEach { (prefix, key) ->
@@ -949,26 +1073,62 @@ class MainActivity : Activity() {
                 }
                 if (figures.childCount > 0) body.addView(figures)
             }
-            body.space(6)
-            val list = card().apply { setPadding(dp(13), dp(4), dp(13), dp(4)) }
-            group.forEachIndexed { index, entry ->
-                if (index > 0) list.addView(View(this).apply { setBackgroundColor(Palette.line) },
-                    LinearLayout.LayoutParams(-1, dp(1)).apply { marginStart = dp(52) })
-                list.addView(entryRow(entry))
-            }
-            body.addView(list)
-            body.space(12)
+            body.addView(details)
+            body.space(8)
         }
         if (hasMore) body.addView(button("加载更多账目") { loadMore() })
     }
 
-    private fun entryRow(entry: Entry): View {
+    private fun recognitionRow(time: String?, last: Boolean): View {
+        val status = row().apply {
+            minimumHeight = dp(60)
+            setPadding(dp(12), 0, dp(12), 0)
+            background = rectangle(Palette.paper, 12)
+            addView(ProgressBar(context).apply {
+                isIndeterminate = true
+                indeterminateTintList = ColorStateList.valueOf(Palette.accent)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(20), dp(20)))
+            addView(label("识别中…", 14f, Palette.muted), LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(10) })
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        return timelineRow(status, time, first = true, last = last).also { voicePlaceholder = it }
+    }
+
+    private fun timelineRow(content: View, time: String?, first: Boolean, last: Boolean) = row().apply {
+        addView(label(time ?: "—", 12f, Palette.muted, true).apply {
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setSingleLine()
+            useFixedWidthNumbers()
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            setAutoSizeTextTypeUniformWithConfiguration(9, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+        }, LinearLayout.LayoutParams(dp(43), -2))
+        addView(object : View(context) {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = dp(2).toFloat() }
+
+            override fun onDraw(canvas: Canvas) {
+                val x = width / 2f
+                val y = height / 2f
+                paint.color = Palette.heroHighlight
+                canvas.drawLine(x, if (first) y else 0f, x, if (last) y else height.toFloat(), paint)
+                paint.color = if (time == null) Palette.heroHighlight else Palette.accent
+                canvas.drawCircle(x, y, dp(4).toFloat(), paint)
+            }
+        }.apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }, LinearLayout.LayoutParams(dp(21), -1))
+        addView(content, LinearLayout.LayoutParams(0, -2, 1f).apply {
+            topMargin = dp(3)
+            bottomMargin = dp(3)
+        })
+    }
+
+    private fun entryRow(entry: Entry, time: String?, queued: Pending?): View {
         val line = row().apply {
             minimumHeight = dp(60)
             setPadding(dp(4), dp(4), dp(4), dp(4))
             background = actionSurface(Palette.paper, 12)
         }
         val category = categories.find { it.id == entry.category }
+            ?: queued?.categorySnapshot?.let { Category(entry.category, it.name, it.type, version = 0) }
         val name = category?.shortName() ?: kinds[entry.kind].orEmpty()
         val icon = categoryIcon(category, entry.kind)
         val (tint, fill) = categoryColors(icon)
@@ -978,7 +1138,8 @@ class MainActivity : Activity() {
         val title = if (entry.kind == "refund" && category != null) "$name · 退款" else name
         description.addView(label(title, 15f, Palette.ink, true))
         val parent = category?.takeIf { it.childName.isNotBlank() }?.parentName.orEmpty()
-        val detail = listOf(parent, entry.note).filter(String::isNotBlank).joinToString(" · ")
+        val pendingLabel = if (queued == null) "" else "待同步"
+        val detail = listOf(pendingLabel, parent, entry.note).filter(String::isNotBlank).joinToString(" · ")
         if (detail.isNotBlank()) description.addView(label(detail, 12f, Palette.muted).apply {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -989,8 +1150,9 @@ class MainActivity : Activity() {
         line.addView(label(amount, 16f, if (prefix == "+") Palette.green else Palette.ink, true).apply {
             useFixedWidthNumbers()
         })
-        line.contentDescription = listOf(title, parent, entry.note, amount).filter(String::isNotBlank).joinToString("，")
-        line.asButton { entryDialog(entry) }
+        line.contentDescription = listOf(time ?: "时间未记录", title, parent, entry.note, amount, pendingLabel)
+            .filter(String::isNotBlank).joinToString("，")
+        line.asButton { if (queued == null) entryDialog(entry) else pendingDialog() }
         return line
     }
 
@@ -1097,7 +1259,7 @@ class MainActivity : Activity() {
 
     private fun kindTabs(body: LinearLayout, selected: String, onSelect: (String) -> Unit) {
         body.addView(row().apply {
-            background = rectangle(Palette.soft, 14, Palette.line)
+            background = rectangle(Palette.soft, 14)
             setPadding(dp(4), dp(4), dp(4), dp(4))
             listOf("expense" to "支出", "income" to "收入").forEach { (kind, title) ->
                 val active = kind == selected
@@ -1201,8 +1363,8 @@ class MainActivity : Activity() {
             .setNegativeButton("取消", null).show()
     }
 
-    private fun entryDialog(existing: Entry? = null, voiceDraft: VoiceDraft? = null) {
-        if (busy && categories.isEmpty() && voiceDraft == null) {
+    private fun entryDialog(existing: Entry? = null) {
+        if (busy && categories.isEmpty()) {
             message("分类正在加载，请稍候")
             return
         }
@@ -1218,13 +1380,14 @@ class MainActivity : Activity() {
                 }
             }
         }
-        sheet = EntrySheet(this, existing, categories, query.day ?: LocalDate.now(), voiceDraft, commit = { value, done ->
+        sheet = EntrySheet(this, existing, categories, query.day ?: LocalDate.now(), commit = { value, done ->
             if (busy) {
                 done("账目正在同步，请稍候再试")
             } else {
                 perform({
-                    if (existing == null) repository.saveNew(value).message
-                    else {
+                    if (existing == null) {
+                        repository.saveNew(value).message
+                    } else {
                         repository.change(value)
                         "账目已更新"
                     }
@@ -1240,16 +1403,7 @@ class MainActivity : Activity() {
                     }
                 }, failure = { done(explain(it)) })
             }
-        }, delete = delete, editSource = voiceDraft?.let { draft ->
-            {
-                editVoiceText(draft.source, null) { revised ->
-                    if (revised != draft.source) {
-                        sheet.dialog.dismiss()
-                        openVoiceDraft(revised)
-                    }
-                }
-            }
-        })
+        }, delete = delete)
         showDialog(sheet.dialog)
         sheet.sizeWindow()
     }
@@ -1326,11 +1480,17 @@ class MainActivity : Activity() {
             iconButton.contentDescription = title
         }
         iconButton.minimumHeight = dp(48)
-        iconButton.background = actionSurface(Palette.paper, 12, Palette.line)
+        iconButton.background = actionSurface(Palette.soft, 12)
         iconButton.setPadding(dp(8), 0, dp(8), 0)
         iconButton.asButton { showCategoryIcons(icon, defaultIcon) { icon = it; renderIconButton() } }
         renderIconButton()
-        form.addView(iconButton)
+        val deleteAction = if (existing != null && group?.children.isNullOrEmpty()) {
+            iconAction(LedgerIcon.TRASH, "删除分类", visibleLabel = false) {}
+        } else null
+        form.addView(row().apply {
+            addView(iconButton, LinearLayout.LayoutParams(0, -2, 1f))
+            if (deleteAction != null) addView(deleteAction, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+        })
         if (group?.children?.isNotEmpty() == true) {
             form.space(8)
             form.addView(label("修改大类名称会同时更新其下 ${group.children.size} 个子类。", 13f, Palette.muted))
@@ -1348,7 +1508,6 @@ class MainActivity : Activity() {
         }
         val builder = AlertDialog.Builder(this).setTitle(title)
             .setView(formScroll(form)).setNegativeButton("取消", null).setPositiveButton("保存", null)
-        if (existing != null && group?.children.isNullOrEmpty()) builder.setNeutralButton("删除", null)
         val dialog = builder.create()
         showDialog(dialog)
         val save = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
@@ -1388,7 +1547,7 @@ class MainActivity : Activity() {
                 errorText.text = explain(it)
             })
         }
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+        deleteAction?.setOnClickListener {
             if (existing == null || busy) return@setOnClickListener
             fun remove(replacement: String? = null) {
                 if (busy) return
@@ -1420,8 +1579,8 @@ class MainActivity : Activity() {
                 val (tint, fill) = categoryColors(icon)
                 val tile = column().apply {
                     gravity = Gravity.CENTER
-                    background = actionSurface(if (selected) Palette.light else Palette.paper, 12,
-                        if (selected) Palette.accent else Palette.line)
+                    background = actionSurface(if (selected) Palette.light else Color.TRANSPARENT, 12,
+                        if (selected) Palette.accent else null)
                     addView(iconBadge(icon, tint, fill, 21, 16), LinearLayout.LayoutParams(dp(34), dp(34)))
                     space(4)
                     addView(label(name, 12f, Palette.ink, selected).apply { gravity = Gravity.CENTER })

@@ -2,6 +2,7 @@ package org.example.suiji
 
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.view.Gravity
@@ -10,7 +11,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 
 internal enum class LedgerIcon {
-    MENU, BACK, CLOSE, DOWN, ADD, SEARCH, CHART, CALENDAR, BOOK, SYNC, TAG,
+    MENU, BACK, CLOSE, TRASH, DOWN, ADD, SEARCH, CHART, CALENDAR, BOOK, SYNC, TAG,
     FOOD, COFFEE, BAG, BUS, HOME, MUSIC, HEALTH, WALLET, SWAP, MORE, NOTE, ERASE,
     GIFT, PLANE, SHIRT, PHONE, PET, SPORT, LIGHTNING, CYCLE, FLOWER, CAMERA, BRIEFCASE, COIN, VOICE, KEYBOARD
 }
@@ -64,7 +65,8 @@ internal fun Context.iconAction(icon: LedgerIcon, title: String, visibleLabel: B
     filled: Boolean = false, action: () -> Unit,
 ) = row().apply {
     val tint = if (filled) Palette.paper else Palette.dark
-    background = actionSurface(if (filled) Palette.dark else Palette.paper, 14, if (filled) null else Palette.line, filled)
+    val fill = when { filled -> Palette.dark; visibleLabel -> Palette.light; else -> Color.TRANSPARENT }
+    background = actionSurface(fill, 14, lightInk = filled)
     minimumWidth = dp(48)
     minimumHeight = dp(48)
     gravity = Gravity.CENTER
@@ -107,6 +109,10 @@ internal class IconView(context: Context, private val icon: LedgerIcon, color: I
             LedgerIcon.MENU -> { path(4, 7, 20, 7); path(4, 12, 20, 12); path(4, 17, 15, 17) }
             LedgerIcon.BACK -> { path(11, 5, 4, 12, 11, 19); path(4, 12, 20, 12) }
             LedgerIcon.CLOSE -> { path(6, 6, 18, 18); path(6, 18, 18, 6) }
+            LedgerIcon.TRASH -> {
+                path(3, 6, 21, 6); path(9, 6, 9, 3, 15, 3, 15, 6)
+                path(5, 6, 6, 21, 18, 21, 19, 6); path(10, 10, 10, 17); path(14, 10, 14, 17)
+            }
             LedgerIcon.DOWN -> path(6, 9, 12, 15, 18, 9)
             LedgerIcon.ADD -> { path(5, 12, 19, 12); path(12, 5, 12, 19) }
             LedgerIcon.SEARCH -> { circle(10, 10, 6f); path(15, 15, 21, 21) }
