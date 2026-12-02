@@ -72,6 +72,7 @@ internal object VoiceDraftParser {
     )
     private val noteAmountSuffix = Regex("^(?:左右|整|吧)")
     private val publicTransport = listOf("公交", "公交车", "地铁", "高铁", "动车", "火车")
+    private val healthActivities = listOf("看病", "挂号", "买药", "保险", "保费", "医保")
     private val transitStations = Regex("(?:公交车?|地铁|高铁|动车|火车)站")
     private val aliases = mapOf(
         "food" to listOf("早饭", "早餐", "午饭", "午餐", "晚饭", "晚餐", "吃饭", "聚餐", "堂食", "外卖"),
@@ -79,11 +80,12 @@ internal object VoiceDraftParser {
         "bus" to publicTransport, "taxi" to listOf("打车", "出租车", "网约车", "滴滴"),
         "grocery" to listOf("日用品", "纸巾", "洗衣液"), "clothes" to listOf("衣服", "鞋子"),
         "house" to listOf("房租", "水费", "电费"), "fun" to listOf("电影", "娱乐"),
-        "health" to listOf("看病", "挂号", "买药"), "salary" to listOf("工资", "薪水"),
+        "health" to healthActivities, "salary" to listOf("工资", "薪水"),
         "bonus" to listOf("奖金", "年终奖"), "parttime" to listOf("兼职", "稿费"),
     )
     private val parentAliases = mapOf(
         "交通" to publicTransport + listOf("机票", "停车", "过路费"),
+        "医疗健康" to healthActivities,
     )
 
     private data class Amount(val range: IntRange, val cents: Long?, val total: Boolean, val hasCurrency: Boolean)
@@ -120,7 +122,8 @@ internal object VoiceDraftParser {
             selected?.id.orEmpty(), parent, activityNote(normalized, text, dates, amounts, categories),
             hasSeveralEntries = hasMultiple,
             readyToSave = amount?.cents != null && (dates.isEmpty() || date != null) &&
-                (amount.hasCurrency || explicitKind != null || selected != null) && !uncertainPayment.containsMatchIn(text),
+                (amount.hasCurrency || explicitKind != null || selected != null || parent != null) &&
+                !uncertainPayment.containsMatchIn(text),
         )
         return if (kind != "transfer" && !hasMultiple && selected == null) draft.withCategoryFallback(categories) else draft
     }
@@ -193,6 +196,7 @@ internal object VoiceDraftParser {
         val aliasKey = when {
             category.parentName == "交通" && exact == "公共交通" -> "bus"
             category.parentName == "交通" && exact == "打车" -> "taxi"
+            exact == "医疗健康" -> "health"
             else -> category.id
         }
         val matchText = if (aliasKey == "bus") transitStations.replace(text, " ") else text

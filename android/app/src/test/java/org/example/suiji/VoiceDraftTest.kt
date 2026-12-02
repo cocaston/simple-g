@@ -76,6 +76,22 @@ class VoiceDraftTest {
         }
     }
 
+    @Test fun recordsInsuranceWithOrWithoutTheCurrencyUnit() {
+        val health = Category("health", "医疗健康", "expense", 1)
+        val available = categories + health
+        for (text in listOf("保险25.02", "保险25.02元", "保险二十五点零二")) {
+            val result = VoiceDraftParser.parse(text, now, null, available)
+            assertEquals(text, 2502L, result.toEntry("insurance")?.cents)
+            assertEquals(text, "保险", result.note)
+            assertEquals(text, "医疗健康 / 其他", result.fallbackCategory?.name)
+        }
+
+        val other = Category("health-other", "医疗健康 / 其他", "expense", 1)
+        val insurance = Category("insurance", "医疗健康 / 保险", "expense", 1)
+        assertEquals("health-other", VoiceDraftParser.parse("保险25.02", now, null, available + other).toEntry("entry")?.category)
+        assertEquals("insurance", VoiceDraftParser.parse("保险25.02", now, null, available + insurance).toEntry("entry")?.category)
+    }
+
     @Test fun fillsTheOtherSubcategoryWhenTheParentIsKnown() {
         val meals = draft("餐饮28.5元")
         assertEquals("餐饮", meals.parent)
