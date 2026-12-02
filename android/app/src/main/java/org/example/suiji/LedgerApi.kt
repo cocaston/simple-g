@@ -1,0 +1,148 @@
+package org.example.suiji
+
+import android.os.Build
+import org.json.JSONObject
+import java.io.IOException
+import java.net.URL
+import java.net.URLEncoder
+import javax.net.ssl.HttpsURLConnection
+
+internal class ApiFailure(val status: Int, val code: String, message: String) : Exception(message)
+internal class LoginRequired(message: String) : Exception(message)
+
+/** Called on the repository's single background executor. */
+internal class LedgerApi(private val vault: Vault, server: String = BuildConfig.SERVER_URL) {
+    private val base = server.trimEnd('/') + "/api/v1"
+    private val loginFile = "session.bin"
+    var session: Session? = null
+        private set
+
+    fun restore(): Session? {
+        try {
+            session = vault.read(loginFile)?.let(Session::read)?.takeUnless { it.demo }
+            return session
+        } catch (error: Exception) {
+            clear()
+            throw LoginRequired("本机登录凭证无法读取，请重新登录")
+        }
+    }
+
+    fun login(name: String, password: String): Session {
+        val result = raw("POST", "/auth/login", json(
+            "username" to name.trim(), "password" to password, "mode" to "token",
+            "device" to ("Android " + Build.MODEL).take(100),
+        ))
+        return Session.read(result).also(::save)
+    }
+
+    private fun save(updated: Session) {
+        if (updated.demo) vault.delete(loginFile) else vault.write(loginFile, updated.body())
+        session = updated
+    }
+
+    private fun clear() {
+        session = null
+        vault.delete(loginFile)
+    }
+
+    fun logout(): Boolean {
+        var revoked = true
+        try {
+            if (session != null) call("POST", "/auth/logout", JSONObject())
+        } catch (_: LoginRequired) {
+            // No active server session remains.
+        } catch (_: Exception) {
+            revoked = false
+        } finally {
+            clear()
+        }
+        return revoked
+    }
+
+    private fun refresh(previous: Session): Session {
+        val updated = try {
+            Session.read(raw("POST", "/auth/refresh",
+                json("mode" to "token", "refreshToken" to previous.refresh), expected = previous.userId))
+        } catch (error: ApiFailure) {
+            if (error.status !in listOf(401, 403)) throw error
+            clear()
+            throw LoginRequired("登录已失效，请重新登录")
+        }
+        if (updated.userId != previous.userId || updated.demo != previous.demo) {
+            clear()
+            throw LoginRequired("会话账号已变化，请重新登录")
+        }
+        save(updated)
+        return updated
+    }
+
+    fun call(
+        method: String, path: String, body: JSONObject? = null, key: String? = null,
+        parameters: Map<String, String> = emptyMap(),
+    ): JSONObject {
+        val previous = session ?: throw LoginRequired("请先登录")
+        val query = parameters.filterValues { it.isNotBlank() }.entries.joinToString("&") { (name, value) ->
+            "${encode(name)}=${encode(value)}"
+        }
+        val route = if (query.isEmpty()) path else "$path?$query"
+        try {
+            return raw(method, route, body, previous, key)
+        } catch (error: ApiFailure) {
+            if (error.status != 401) throw error
+        }
+        val latest = refresh(previous)
+        try {
+            return raw(method, route, body, latest, key)
+        } catch (error: ApiFailure) {
+            if (error.status != 401) throw error
+            clear()
+            throw LoginRequired("登录已失效，请重新登录")
+        }
+    }
+
+    private fun raw(
+        method: String, path: String, body: JSONObject? = null,
+        current: Session? = null, key: String? = null, expected: String? = current?.userId,
+    ): JSONObject {
+        val connection = URL(base + path).openConnection() as HttpsURLConnection
+        connection.instanceFollowRedirects = false
+        connection.connectTimeout = 8_000
+        connection.readTimeout = 12_000
+        connection.useCaches = false
+        try {
+            connection.requestMethod = method
+            connection.setRequestProperty("Accept", "application/json")
+            if (current != null) connection.setRequestProperty("Authorization", "Bearer ${current.access}")
+            if (expected != null) connection.setRequestProperty("X-Suiji-User", expected)
+            if (key != null) connection.setRequestProperty("Idempotency-Key", key)
+            if (body != null) {
+                val bytes = body.toString().toByteArray(Charsets.UTF_8)
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.setFixedLengthStreamingMode(bytes.size)
+                connection.outputStream.use { it.write(bytes) }
+            }
+            val code = connection.responseCode
+            if (code in 300..399) throw IOException("服务地址发生跳转，连接已终止")
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val content = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            val data = runCatching { JSONObject(content) }.getOrNull()
+            if (code !in 200..299) {
+                val failure = data?.optJSONObject("error")
+                throw ApiFailure(code, failure?.optString("code").orEmpty(),
+                    failure?.optString("message")?.takeIf(String::isNotBlank) ?: "服务器返回 HTTP $code")
+            }
+            val responseOwner = connection.getHeaderField("X-Suiji-User")
+            if (expected != null && responseOwner != null && responseOwner != expected) {
+                throw LoginRequired("会话账号已变化，请重新登录")
+            }
+            return data ?: throw IOException("服务器响应格式不正确")
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    companion object {
+        fun encode(value: String): String = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+    }
+}

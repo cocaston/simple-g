@@ -1,8 +1,10 @@
 手机 App 与小程序、网页共用 /api/v1。业务字段和状态码没有平台差异。
 
+演示站启用后，可使用用户名 test 和部署者提供的口令登录，登录和会话响应带有 demo=true。该账号每次登录获得独立临时账本，请仅在内存中存放其 Token、缓存与待同步记录。会话最长 30 分钟，密码、设备及备份接口受限。
+
 1. POST /auth/login，请求 mode=token，收到 accessToken 与 refreshToken。
 2. 访问业务接口时发送 Authorization: Bearer <accessToken>。
-3. accessToken 最长 15 分钟；失效后 POST /auth/refresh，body 包含 mode=token 和 refreshToken。替换保存返回的两个新 Token。refreshToken 绝对有效期 30 天，刷新不延长此期限。
+3. accessToken 默认最长 15 分钟。失效后 POST /auth/refresh，body 包含 mode=token 和 refreshToken。替换保存返回的两个新 Token。refreshToken 默认绝对有效期 30 天，实际以响应时间戳为准。刷新不延长此期限。
 4. 同一设备只允许一个刷新请求同时执行。旧刷新 Token 再次使用会撤销该设备会话。
 5. 手机原生应用应把 Token 放入操作系统提供的安全凭据存储；不要放在日志、URL 或明文配置文件中。
 6. 每笔账目在客户端生成稳定 id；每次逻辑写入生成固定 Idempotency-Key。超时重试要使用原 id、原请求内容、原 Key。

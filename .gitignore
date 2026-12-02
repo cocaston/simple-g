@@ -4,6 +4,17 @@ node_modules/
 !.env.example
 /ledger-server/data/
 /ledger-server/work/
+/ledger-server/secrets/
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.apk
+*.aab
+id_ed25519
+id_rsa
 *.sqlite
 *.sqlite-*
 *.sqlite3

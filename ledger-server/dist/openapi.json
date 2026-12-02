@@ -7,7 +7,7 @@
   },
   "servers": [
     {
-      "url": "/api/v1"
+      "url": "./api/v1"
     }
   ],
   "paths": {
@@ -55,7 +55,7 @@
     "/auth/login": {
       "post": {
         "summary": "账号密码登录",
-        "description": "网页使用 cookie；小程序及手机 mode=token。Cookie Token 不返回到响应体。",
+        "description": "网页使用 cookie，小程序和手机使用 mode=token。Cookie Token 不返回到响应体。公开测试账号默认关闭，尝试登录时返回 403 TEST_DISABLED。启用后，使用用户名 test 和部署者提供的口令登录，每次开启独立的临时账本，会话最长 30 分钟。密码、设备和备份接口返回 403 TEST_RESTRICTED。",
         "security": [],
         "parameters": [],
         "requestBody": {
@@ -126,7 +126,7 @@
             "$ref": "#/components/responses/Error"
           },
           "429": {
-            "description": "密码失败次数超过限额。",
+            "description": "密码失败次数或同地址测试会话的开启次数超过限额。",
             "headers": {
               "Retry-After": {
                 "description": "再次尝试前建议等待的秒数",
@@ -145,7 +145,7 @@
             }
           },
           "503": {
-            "description": "密码校验队列已满或排队超时。",
+            "description": "密码校验队列已满、排队超时或测试会话已满。",
             "headers": {
               "Retry-After": {
                 "description": "再次尝试前建议等待的秒数",
@@ -593,6 +593,272 @@
         }
       }
     },
+    "/admin/users": {
+      "get": {
+        "summary": "管理员查看账号列表",
+        "description": "服务端校验管理员角色。列表仅包含账号状态，不含密码哈希或账目。",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "after",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          },
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ManagedUser"
+                      }
+                    },
+                    "nextAfter": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "summary": "管理员创建普通账号",
+        "description": "管理员角色仅可通过服务器终端创建。网页 Cookie 请求须带 X-CSRF-Token。",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "username",
+                  "password"
+                ],
+                "properties": {
+                  "username": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 40
+                  },
+                  "password": {
+                    "type": "string",
+                    "format": "password",
+                    "minLength": 12,
+                    "maxLength": 128
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "user": {
+                      "$ref": "#/components/schemas/ManagedUser"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/users/{id}": {
+      "patch": {
+        "summary": "管理员停用或恢复普通账号",
+        "description": "停用后撤销现有登录会话。不能停用管理员。网页 Cookie 请求须带 X-CSRF-Token。",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9_.:-]{1,100}$"
+            }
+          },
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "disabled"
+                ],
+                "properties": {
+                  "disabled": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "user": {
+                      "$ref": "#/components/schemas/ManagedUser"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/transactions": {
       "get": {
         "summary": "筛选与分页查询账目",
@@ -720,7 +986,7 @@
       },
       "post": {
         "summary": "创建Transaction",
-        "description": "建议客户端提供稳定 id，避免网络超时后重复创建。",
+        "description": "建议客户端提供稳定 id，避免网络超时后重复创建。 提供 categorySnapshot 时，缺失分类按同名称和类型复用或创建，并与账目在同一事务中保存。",
         "security": [
           {
             "bearerAuth": []
@@ -757,27 +1023,64 @@
               "schema": {
                 "allOf": [
                   {
-                    "$ref": "#/components/schemas/TransactionInput"
-                  },
-                  {
-                    "required": [
-                      "date",
-                      "kind",
-                      "cents"
-                    ],
-                    "if": {
-                      "properties": {
-                        "kind": {
-                          "not": {
-                            "const": "transfer"
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/TransactionInput"
+                      },
+                      {
+                        "required": [
+                          "date",
+                          "kind",
+                          "cents"
+                        ],
+                        "if": {
+                          "properties": {
+                            "kind": {
+                              "not": {
+                                "const": "transfer"
+                              }
+                            }
                           }
+                        },
+                        "then": {
+                          "required": [
+                            "category"
+                          ]
                         }
                       }
-                    },
-                    "then": {
-                      "required": [
-                        "category"
-                      ]
+                    ]
+                  },
+                  {
+                    "properties": {
+                      "categorySnapshot": {
+                        "oneOf": [
+                          {
+                            "type": "object",
+                            "required": [
+                              "name",
+                              "type"
+                            ],
+                            "properties": {
+                              "name": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 80
+                              },
+                              "type": {
+                                "type": "string",
+                                "enum": [
+                                  "expense",
+                                  "income"
+                                ]
+                              }
+                            }
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "离线新增可提供原分类的名称和收支类型。null 使用服务端仍保留的删除前分类信息。"
+                      }
                     }
                   }
                 ]
@@ -2890,6 +3193,13 @@
           "username": {
             "type": "string"
           },
+          "role": {
+            "enum": [
+              "admin",
+              "user",
+              "test"
+            ]
+          },
           "sessionId": {
             "type": "string"
           },
@@ -2898,6 +3208,10 @@
               "cookie",
               "token"
             ]
+          },
+          "demo": {
+            "type": "boolean",
+            "description": "true 表示当前会话使用独立的临时测试账本"
           },
           "csrfToken": {
             "type": "string"
@@ -2913,6 +3227,36 @@
             "description": "毫秒 Unix 时间戳"
           },
           "refreshExpiresAt": {
+            "type": "integer"
+          }
+        }
+      },
+      "ManagedUser": {
+        "type": "object",
+        "required": [
+          "id",
+          "username",
+          "role",
+          "disabled",
+          "createdAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "admin",
+              "user"
+            ]
+          },
+          "disabled": {
+            "type": "boolean"
+          },
+          "createdAt": {
             "type": "integer"
           }
         }

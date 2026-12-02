@@ -1,0 +1,8 @@
+# 复制为 server.local.properties，并填写部署好的 HTTPS 地址，可包含反向代理的路径前缀。
+suijiApiBase=
+# 发布或覆盖安装时，使用对应安装包自己的应用 ID。
+suijiApplicationId=org.example.suiji
+
+# 可以更换为提供相同模型文件的 HTTPS 镜像。构建和下载都会校验文件内容。
+suijiLedgerModelUrl=https://modelscope.cn/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/master/qwen2.5-0.5b-instruct-q4_0.gguf
+suijiSpeechModelUrl=https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip

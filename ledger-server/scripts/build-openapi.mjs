@@ -8,13 +8,27 @@ const response=schema=>({description:'成功',content:{'application/json':{schem
 const accountParameter={name:'X-Suiji-User',in:'header',schema:{type:'string'},description:'本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。'};
 const paths={};function add(path,method,summary,{body,result={type:'object'},parameters=[],publicRoute=false,status='200',description=''}={}){paths[path]??={};paths[path][method]={summary,description,security:publicRoute?[]:[{bearerAuth:[]},{cookieAuth:[]}],parameters:publicRoute?parameters:[...parameters,accountParameter],...body?{requestBody:request(body)}:{},responses:{[status]:response(result),400:{$ref:'#/components/responses/Error'},401:{$ref:'#/components/responses/Error'},403:{$ref:'#/components/responses/Error'},404:{$ref:'#/components/responses/Error'},409:{$ref:'#/components/responses/Error'},...body?{413:{$ref:'#/components/responses/Error'},415:{$ref:'#/components/responses/Error'}}:{},429:{$ref:'#/components/responses/Error'}}};}
 add('/health','get','服务健康状态',{publicRoute:true,description:'检查数据库读取。无法读取时返回 503 DATABASE_UNAVAILABLE。'});paths['/health'].get.responses[503]={$ref:'#/components/responses/Error'};
-add('/auth/login','post','账号密码登录',{publicRoute:true,body:{type:'object',required:['username','password'],properties:{username:{type:'string'},password:{type:'string',format:'password'},mode:{type:'string',enum:['cookie','token'],default:'cookie'},device:{type:'string',maxLength:100}}},result:ref('Auth'),description:'网页使用 cookie；小程序及手机 mode=token。Cookie Token 不返回到响应体。'});
+add('/auth/login','post','账号密码登录',{publicRoute:true,body:{type:'object',required:['username','password'],properties:{username:{type:'string'},password:{type:'string',format:'password'},mode:{type:'string',enum:['cookie','token'],default:'cookie'},device:{type:'string',maxLength:100}}},result:ref('Auth'),description:'网页使用 cookie，小程序和手机使用 mode=token。Cookie Token 不返回到响应体。公开测试账号默认关闭，尝试登录时返回 403 TEST_DISABLED。启用后，使用用户名 test 和部署者提供的口令登录，每次开启独立的临时账本，会话最长 30 分钟。密码、设备和备份接口返回 403 TEST_RESTRICTED。'});
 const loginRetry=(description)=>({description,headers:{'Retry-After':{description:'再次尝试前建议等待的秒数',schema:{type:'integer',minimum:1}}},content:{'application/json':{schema:ref('Error')}}});
-paths['/auth/login'].post.responses[429]=loginRetry('密码失败次数超过限额。');
-paths['/auth/login'].post.responses[503]=loginRetry('密码校验队列已满或排队超时。');
+paths['/auth/login'].post.responses[429]=loginRetry('密码失败次数或同地址测试会话的开启次数超过限额。');
+paths['/auth/login'].post.responses[503]=loginRetry('密码校验队列已满、排队超时或测试会话已满。');
 add('/auth/refresh','post','旋转刷新凭证',{publicRoute:true,body:{type:'object',properties:{mode:{type:'string',enum:['cookie','token']},refreshToken:{type:'string'}}},result:ref('Auth'),parameters:[accountParameter],description:'token 模式发送 refreshToken；cookie 模式发送 X-Suiji-Refresh: 1，并通过 Origin 校验。旧刷新凭证复用会撤销该设备会话。'});
 add('/auth/me','get','当前账号及会话',{result:ref('Auth')});add('/auth/logout','post','退出当前或全部设备',{body:{type:'object',properties:{allSessions:{type:'boolean',default:false}}}});add('/auth/password','post','修改密码并撤销全部会话',{body:{type:'object',required:['currentPassword','newPassword'],properties:{currentPassword:{type:'string',format:'password'},newPassword:{type:'string',minLength:12,maxLength:128,format:'password'}}}});add('/auth/sessions','get','列出登录设备');add('/auth/sessions/{id}','delete','撤销指定设备会话',{parameters:[idParameter]});
 paths['/auth/password'].post.responses[503]=loginRetry('密码校验队列已满或排队超时。');
+const managedUser={type:'object',properties:{user:ref('ManagedUser')}};
+add('/admin/users','get','管理员查看账号列表',{
+ parameters:[{name:'after',in:'query',schema:{type:'string'}},{name:'limit',in:'query',schema:{type:'integer',minimum:1,maximum:100}}],
+ description:'服务端校验管理员角色。列表仅包含账号状态，不含密码哈希或账目。',
+ result:{type:'object',properties:{items:{type:'array',items:ref('ManagedUser')},nextAfter:{type:['string','null']}}},
+});
+add('/admin/users','post','管理员创建普通账号',{
+ body:{type:'object',required:['username','password'],properties:{username:{type:'string',minLength:3,maxLength:40},password:{type:'string',format:'password',minLength:12,maxLength:128}}},
+ result:managedUser,status:'201',description:'管理员角色仅可通过服务器终端创建。网页 Cookie 请求须带 X-CSRF-Token。',
+});
+add('/admin/users/{id}','patch','管理员停用或恢复普通账号',{
+ parameters:[idParameter],body:{type:'object',required:['disabled'],properties:{disabled:{type:'boolean'}}},result:managedUser,
+ description:'停用后撤销现有登录会话。不能停用管理员。网页 Cookie 请求须带 X-CSRF-Token。',
+});
 for(const [route,name] of [['transactions','Transaction'],['categories','Category']]){const input=ref(name+'Input');add('/'+route,'get',route==='transactions'?'筛选与分页查询账目':'列出当前分类',{parameters:route==='transactions'?['start','end','kind','category','q','page','limit'].map(n=>({name:n,in:'query',schema:n==='page'||n==='limit'?{type:'integer',minimum:1,...n==='limit'?{maximum:200}:{}}:{type:'string'}})):[]});add('/'+route,'post','创建'+name,{body:input,parameters:[keyParameter],status:'201',description:'建议客户端提供稳定 id，避免网络超时后重复创建。'});add('/'+route+'/{id}','get','读取单条'+name,{parameters:[idParameter]});add('/'+route+'/{id}','patch','修改'+name,{body:{allOf:[input,{type:'object',required:['version'],properties:{version:scalar.version}}]},parameters:[idParameter,keyParameter],description:'PATCH 只需发送待修改字段和 version。version 冲突返回 409 及 current。'});add('/'+route+'/{id}','delete','软删除'+name,{body:{type:'object',required:['version'],properties:{version:scalar.version,...route==='categories'?{replacementId:{type:'string',description:'分类被账目使用时必须指定同类型迁移分类'}}:{}}},parameters:[idParameter,keyParameter]});add('/'+route+'/{id}/restore','post','恢复已删除'+name,{body:{type:'object',required:['version'],properties:{version:scalar.version}},parameters:[idParameter,keyParameter]});}
 add('/batch','post','原子批量修改',{body:{type:'object',required:['operations'],properties:{operations:{type:'array',minItems:1,maxItems:MAX_OPERATIONS,items:ref('Operation')}}},parameters:[keyParameter],description:'全部成功才提交；失败时全部回滚。操作按数组顺序执行。返回所有 changes events 与当前 cursor。'});
 add('/snapshot','get','获取当前完整账本和同步起点',{description:'首次登录或本地缓存丢失时使用。返回 data.categories、data.records（含 version）和 cursor；后续使用增量同步。较大账本可使用分页快照。第一页指定 limit，后续带 cursor 和上一页 nextAfter。并发写入时返回 409 SNAPSHOT_CHANGED，应从第一页重新读取。',parameters:[{name:'limit',in:'query',schema:{type:'integer',minimum:1,maximum:2000}},{name:'cursor',in:'query',schema:{type:'integer',minimum:0}},{name:'after',in:'query',schema:{type:'string'}}]});
@@ -26,7 +40,12 @@ const transactionInput={type:'object',properties:scalar},categoryInput={type:'ob
  transaction:{allOf:[ref('TransactionInput'),{required:['date','kind','cents'],if:{properties:{kind:{not:{const:'transfer'}}}},then:{required:['category']}}]},
  category:{allOf:[ref('CategoryInput'),{required:['name','type']}]},
 };
-paths['/transactions'].post.requestBody.content['application/json'].schema=createInput.transaction;
+paths['/transactions'].post.requestBody.content['application/json'].schema={allOf:[createInput.transaction,{
+ properties:{categorySnapshot:{oneOf:[{type:'object',required:['name','type'],properties:{
+  name:categoryInput.properties.name,type:categoryInput.properties.type,
+ }},{type:'null'}],description:'离线新增可提供原分类的名称和收支类型。null 使用服务端仍保留的删除前分类信息。'}},
+}]};
+paths['/transactions'].post.description+=' 提供 categorySnapshot 时，缺失分类按同名称和类型复用或创建，并与账目在同一事务中保存。';
 paths['/categories'].post.requestBody.content['application/json'].schema=createInput.category;
 for(const [route,name] of [['transactions','Transaction'],['categories','Category']]){
  const restore=paths['/'+route+'/{id}/restore'].post;
@@ -56,10 +75,11 @@ schemas.Backup={type:'object',required:['version','records','categories'],proper
  categories:{type:'array',maxItems:MAX_BACKUP_CATEGORIES,items:{allOf:[createInput.category,{required:['id']}]}},
  exportedAt:{type:'string',format:'date-time'},
 }};
-schemas.Auth={type:'object',properties:{userId:{type:'string'},username:{type:'string'},sessionId:{type:'string'},mode:{enum:['cookie','token']},csrfToken:{type:'string'},accessToken:{type:'string'},refreshToken:{type:'string'},expiresAt:{type:'integer',description:'毫秒 Unix 时间戳'},refreshExpiresAt:{type:'integer'}}};
+schemas.Auth={type:'object',properties:{userId:{type:'string'},username:{type:'string'},role:{enum:['admin','user','test']},sessionId:{type:'string'},mode:{enum:['cookie','token']},demo:{type:'boolean',description:'true 表示当前会话使用独立的临时测试账本'},csrfToken:{type:'string'},accessToken:{type:'string'},refreshToken:{type:'string'},expiresAt:{type:'integer',description:'毫秒 Unix 时间戳'},refreshExpiresAt:{type:'integer'}}};
+schemas.ManagedUser={type:'object',required:['id','username','role','disabled','createdAt'],properties:{id:{type:'string'},username:{type:'string'},role:{enum:['admin','user']},disabled:{type:'boolean'},createdAt:{type:'integer'}}};
 schemas.Error={type:'object',required:['error','requestId'],properties:{error:{type:'object',required:['code','message'],properties:{code:{type:'string'},message:{type:'string'},details:{type:'object'}}},requestId:{type:'string'}}};
 const securitySchemes={bearerAuth:{type:'http',scheme:'bearer',bearerFormat:'opaque token'},cookieAuth:{type:'apiKey',in:'cookie',name:'__Host-suiji_access'}};
-const schema={openapi:'3.1.0',info:{title:'随记统一 API',version:'1.0.0',description:'网页端、小程序与手机 App 共用同一业务 API。CNY 整数分；自然日期 YYYY-MM-DD。认证区分 Cookie 与 Bearer 传输方式，业务接口相同。'},servers:[{url:'/api/v1'}],paths,components:{securitySchemes,parameters:{IdempotencyKey:keyParameter},responses:{Error:response(ref('Error'))},schemas}};
+const schema={openapi:'3.1.0',info:{title:'随记统一 API',version:'1.0.0',description:'网页端、小程序与手机 App 共用同一业务 API。CNY 整数分；自然日期 YYYY-MM-DD。认证区分 Cookie 与 Bearer 传输方式，业务接口相同。'},servers:[{url:'./api/v1'}],paths,components:{securitySchemes,parameters:{IdempotencyKey:keyParameter},responses:{Error:response(ref('Error'))},schemas}};
 
 schemas.Event={type:'object',required:['entity','id','data','cursor'],properties:{entity:{enum:['category','transaction']},id:scalar.id,cursor:{type:'integer'},data:{oneOf:[ref('Category'),ref('Transaction')]}}};
 schemas.ExactCents={oneOf:[{type:'integer',minimum:Number.MIN_SAFE_INTEGER,maximum:Number.MAX_SAFE_INTEGER},{type:'string',pattern:'^-?[0-9]+$'}]};

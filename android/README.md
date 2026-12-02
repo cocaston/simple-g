@@ -1,0 +1,47 @@
+# 随记 Android
+
+原生 Kotlin Android 应用。与网页、小程序共用随记的账户和 API。
+
+- 账目页支持快速录入、修改、删除、按月查看、分页和筛选。
+- 统计由服务端计算，提供每日及近 12 个月趋势，以及收入和支出分类汇总。
+- 我的页面可新增、重命名或删除分类，查看待同步账目与退出登录。已有账目的分类在删除时可迁移到其他分类。
+- 新增账目在断网时进入待同步队列，重试时如果服务端找不到原分类，会按类型和名称复用或创建分类。校验失败的账目保留在队列里，其他账目继续同步。修改和删除需要联网。
+- 底栏波形按钮用于切换语音模式。按住录音，松开后确认或修改本机转写的普通话文字。确认后生成一笔可编辑的草稿，金额和日期按本机规则提取，原文带入备注。仅点击「保存」才入账。
+- 左侧菜单的「离线记账模型」用于安装 Qwen2.5-0.5B-Instruct 的 Q4_0 模型，约 429 MB，安装后可在 ARM64 安卓设备上为尚未匹配分类的草稿离线推荐分类。
+- 登录凭证和正式账号的本地队列使用 Android Keystore 加密。测试账号的凭证与队列仅在当前应用进程保留。
+
+## 构建
+
+使用 JDK 17、Android SDK Platform 36、Build Tools 35.0.0 和 Gradle Wrapper。在 Android Studio 中打开 `android` 目录，或在该目录中执行以下命令。
+
+Linux / macOS
+
+```sh
+cp server.properties.example server.local.properties
+# 编辑 server.local.properties，填写 suijiApiBase
+./gradlew :app:testDebugUnitTest :app:assembleDebug
+```
+
+Windows PowerShell
+
+```powershell
+Copy-Item server.properties.example server.local.properties
+# 编辑 server.local.properties，填写 suijiApiBase
+.\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
+```
+
+`suijiApiBase` 使用 HTTPS，可包含部署路径。`suijiLedgerModelUrl` 是应用内 Qwen 的下载地址，`suijiSpeechModelUrl` 是构建时 Vosk 的下载地址。`server.local.properties` 已被 Git 忽略。CI 可用 `SUIJI_API_BASE`、`SUIJI_LEDGER_MODEL_URL`、`SUIJI_SPEECH_MODEL_URL`，或使用对应的 `-P` 参数。优先级依次为 `-P` 参数、环境变量、本地文件、模板。修改配置后重新构建 APK。
+
+`suijiApplicationId` 也可用 `SUIJI_ANDROID_APPLICATION_ID` 或 `-PsuijiApplicationId` 设置。要覆盖已有安装并保留本地账目，请使用相同的应用 ID 和签名。构建 APK 时只填入该 APK 用户需要访问的服务器地址。
+
+APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。最低要求为 Android 8（API 26）。
+
+调试 APK 可用于安装体验。发布版本需要使用自有签名密钥，再生成发行 APK 或 AAB。
+
+首次构建会下载约 42 MB 的 Vosk 普通话模型并校验 SHA-256。已有对应模型压缩包时，可用 `-PsuijiSpeechModel=压缩包路径` 构建。安装包已包含该模型。
+
+## 第三方组件
+
+- Vosk Android 引擎和 Vosk 普通话模型使用 [Apache 2.0 许可证](app/src/main/assets/licenses/vosk-apache-2.0.txt)。
+- 应用随附 [llama-android](app/src/main/assets/licenses/llama-android-mit.txt) 和 [llama.cpp](app/src/main/assets/licenses/llama-cpp-mit.txt) 的 MIT 许可证。
+- Qwen2.5-0.5B-Instruct-GGUF 由应用按需下载，使用 Apache 2.0 许可证。 [Qwen 模型说明](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF)

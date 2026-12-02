@@ -2,12 +2,136 @@ import test from 'node:test';import assert from 'node:assert/strict';import http
 import {createApp} from './server.mjs';import {openDatabase,createUser} from './db.mjs';import {hashPassword,randomToken} from './auth.mjs';import {SuijiClient,PersistentOutbox} from './dist/api-client.mjs';import {defaults} from './dist/core.mjs';
 import {spawnSync} from 'node:child_process';
 import {authService} from './api-auth.mjs';
-const password=randomToken(),passwordHash=await hashPassword(password);
-async function fixture(t, options={}){const root=path.resolve(process.env.TEST_WORK_DIR||'work');fs.mkdirSync(root,{recursive:true});const dir=fs.mkdtempSync(path.join(root,'v1-test-')),db=openDatabase(path.join(dir,'app.sqlite'));createUser(db,{id:'alice',username:'alice',passwordHash});createUser(db,{id:'bob',username:'bob',passwordHash});let clock=Date.now();const app=createApp({db,origin:'http://localhost',secure:false,now:()=>clock,accessMs:1000,refreshMs:10000,corsOrigins:['https://web.example.com'],...options});await new Promise(r=>app.listen(0,'127.0.0.1',r));const port=app.address().port;t.after(async()=>{await new Promise(r=>app.close(r));db.close();if(dir.startsWith(root+path.sep))fs.rmSync(dir,{recursive:true,force:true});});
+const password=randomToken(),passwordHash=await hashPassword(password),demoPassword=randomToken();
+async function fixture(t, options={}){const root=path.resolve(process.env.TEST_WORK_DIR||'work');fs.mkdirSync(root,{recursive:true});const dir=fs.mkdtempSync(path.join(root,'v1-test-')),db=openDatabase(path.join(dir,'app.sqlite'));createUser(db,{id:'alice',username:'alice',passwordHash});createUser(db,{id:'bob',username:'bob',passwordHash});let clock=Date.now();const app=createApp({db,origin:'http://localhost',secure:false,now:()=>clock,accessMs:1000,refreshMs:10000,corsOrigins:['https://web.example.com'],testAccountPassword:demoPassword,...options});await new Promise(r=>app.listen(0,'127.0.0.1',r));const port=app.address().port;t.after(async()=>{await new Promise(r=>app.close(r));db.close();if(dir.startsWith(root+path.sep))fs.rmSync(dir,{recursive:true,force:true});});
  const request=(method,p,body,headers={})=>new Promise((resolve,reject)=>{const r=http.request({host:'127.0.0.1',port,path:p,method,headers:{Host:'localhost',...body!==undefined?{'Content-Type':'application/json','Content-Length':Buffer.byteLength(JSON.stringify(body))}:{},...headers}},res=>{let text='';res.on('data',c=>text+=c);res.on('end',()=>{let data;try{data=JSON.parse(text);}catch{data=text;}resolve({status:res.statusCode,data,headers:res.headers});});});r.on('error',reject);r.end(body===undefined?undefined:JSON.stringify(body));});
  async function login(username='alice',mode='token'){const r=await request('POST','/api/v1/auth/login',{username,password,mode,device:'test'},mode==='cookie'?{Origin:'http://localhost'}:{});assert.equal(r.status,200,JSON.stringify(r.data));return r;}
  const auth=r=>({Authorization:'Bearer '+r.data.accessToken});const write=(r,key=randomUUID())=>({...auth(r),'Idempotency-Key':key});return{db,request,login,auth,write,advance:n=>clock+=n,dir,port};}
 const transaction=(extra={})=>({id:randomUUID(),date:'2026-11-30',kind:'expense',cents:1250,category:'food',note:'午饭',...extra});
+test('administrators create and disable regular users without gaining ledger access',async t=>{
+ const f=await fixture(t,{enableTestAccounts:true});
+ createUser(f.db,{id:'administrator',username:'administrator',passwordHash,administrator:true});
+ const regular=await f.login();
+ const admin=await f.login('administrator','cookie');
+ const cookie=admin.headers['set-cookie'].map(value=>value.split(';')[0]).join('; ');
+ const adminHeaders={Cookie:cookie,Origin:'http://localhost','X-CSRF-Token':admin.data.csrfToken};
+ const testUser=await f.request('POST','/api/v1/auth/login',{mode:'token',username:'test',password:demoPassword});
+ assert.equal(admin.data.role,'admin');
+ assert.equal(regular.data.role,'user');
+ assert.equal(testUser.data.role,'test');
+ const accounts='/api/v1/admin/users';
+ assert.equal((await f.request('GET',accounts)).status,401);
+ assert.equal((await f.request('GET',accounts,undefined,f.auth(regular))).status,403);
+ assert.equal((await f.request('GET',accounts,undefined,f.auth(testUser))).status,403);
+ const page=await f.request('GET',accounts+'?limit=1',undefined,adminHeaders);
+ assert.equal(page.status,200);
+ assert.equal(page.data.items.length,1);
+ assert.equal(page.data.items[0].username,page.data.nextAfter);
+ const following=await f.request('GET',accounts+'?after='+page.data.nextAfter,undefined,adminHeaders);
+ assert.equal(following.data.items.length,2);
+ assert.ok(!JSON.stringify(following.data).includes(passwordHash));
+ assert.equal((await f.request('POST',accounts,{username:'added',password},{Cookie:cookie,Origin:'http://localhost'})).status,403);
+ const create=await f.request('POST',accounts,{username:'added',password,administrator:true,role:'admin'},adminHeaders);
+ assert.equal(create.status,201);
+ assert.equal(create.data.user.role,'user');
+ assert.equal((await f.request('POST',accounts,{username:'added',password},adminHeaders)).status,409);
+ assert.match(f.db.prepare('SELECT password_hash FROM users WHERE username=?').get('added').password_hash,/^scrypt:/);
+ const added=await f.login('added');
+ const row=transaction();
+ assert.equal((await f.request('POST','/api/v1/transactions',row,f.write(added))).status,201);
+ assert.equal((await f.request('GET','/api/v1/transactions/'+row.id,undefined,adminHeaders)).status,404);
+ assert.equal((await f.request('PATCH',accounts+'/administrator',{disabled:true},adminHeaders)).status,403);
+ const target=accounts+'/'+create.data.user.id;
+ assert.equal((await f.request('PATCH',target,{disabled:true},adminHeaders)).data.user.disabled,true);
+ assert.equal((await f.request('GET','/api/v1/snapshot',undefined,f.auth(added))).status,401);
+ assert.equal((await f.request('POST','/api/v1/auth/refresh',{mode:'token',refreshToken:added.data.refreshToken})).status,401);
+ assert.equal((await f.request('POST','/api/v1/auth/login',{mode:'token',username:'added',password})).status,401);
+ assert.equal((await f.request('PATCH',target,{disabled:false},adminHeaders)).data.user.disabled,false);
+ const fresh=await f.login('added');
+ assert.equal((await f.request('GET','/api/v1/transactions/'+row.id,undefined,f.auth(fresh))).status,200);
+ assert.equal((await f.request('GET','/api/v1/auth/me',undefined,f.auth(added))).status,401);
+});
+test('public test logins use isolated memory ledgers with restricted permissions', async t=>{
+ const f=await fixture(t,{enableTestAccounts:true});
+ const loginTest=(mode='token',password=demoPassword)=>f.request('POST','/api/v1/auth/login',{
+  username:'test',password,mode,
+ },mode==='cookie'?{Origin:'http://localhost'}:{});
+ assert.throws(()=>createUser(f.db,{id:'reserved',username:'TEST',passwordHash}),/保留的测试账号/);
+ assert.equal((await loginTest('token','wrong')).status,401);
+ const native=await loginTest(),web=await loginTest('cookie'),normal=await f.login();
+ assert.equal(native.status,200);
+ assert.equal(native.data.demo,true);
+ assert.equal(web.data.username,'test');
+ assert.notEqual(native.data.userId,web.data.userId);
+ const cookie=web.headers['set-cookie'].map(value=>value.split(';')[0]).join('; ');
+ const row=transaction({note:'临时账目'});
+ assert.equal((await f.request('POST','/api/v1/transactions',row,f.write(native))).status,201);
+ const privateRow=transaction({note:'正式账号账目'});
+ assert.equal((await f.request('POST','/api/v1/transactions',privateRow,f.write(normal))).status,201);
+ assert.equal((await f.request('GET','/api/v1/transactions/'+privateRow.id,undefined,f.auth(native))).status,404);
+ assert.equal((await f.request('GET','/api/v1/transactions',undefined,{Cookie:cookie})).data.total,0);
+ assert.equal((await f.request('POST','/api/v1/transactions',row,{Cookie:cookie,Origin:'http://localhost'})).status,403);
+ const webWrite={Cookie:cookie,Origin:'http://localhost','X-CSRF-Token':web.data.csrfToken,'Idempotency-Key':randomUUID()};
+ assert.equal((await f.request('POST','/api/v1/transactions',row,webWrite)).status,201);
+ assert.equal((await f.request('GET','/api/v1/statistics',undefined,f.auth(native))).data.totals.expense,1250);
+ for(const [method,endpoint,body] of [
+  ['POST','auth/password',{}],['GET','auth/sessions'],['DELETE','auth/sessions/'+normal.data.sessionId],
+  ['GET','backups/export'],['POST','backups/restore',{}],
+ ]){
+  const response=await f.request(method,'/api/v1/'+endpoint,body,f.auth(native));
+  assert.equal(response.status,403);
+  assert.equal(response.data.error.code,'TEST_RESTRICTED');
+ }
+ const batch={operations:Array.from({length:100},()=>({entity:'transaction',action:'create',data:transaction()}))};
+ assert.equal((await f.request('POST','/api/v1/batch',batch,f.write(native))).data.error.code,'TEST_LIMIT');
+ assert.equal((await f.request('GET','/api/v1/transactions',undefined,f.auth(native))).data.total,1);
+ assert.equal(f.db.prepare('SELECT count(*) AS n FROM users').get().n,2);
+ assert.equal(f.db.prepare('SELECT count(*) AS n FROM transactions_v1').get().n,1);
+ assert.equal(f.db.prepare('SELECT count(*) AS n FROM api_sessions').get().n,1);
+ assert.equal((await f.request('POST','/api/v1/auth/logout',{},webWrite)).status,200);
+ assert.equal((await f.request('GET','/api/v1/snapshot',undefined,{Cookie:cookie})).status,401);
+ assert.equal((await f.request('GET','/api/v1/transactions',undefined,f.auth(native))).data.total,1);
+ assert.equal((await f.request('GET','/api/v1/transactions',undefined,f.auth(await loginTest()))).data.total,0);
+ f.advance(1001);
+ const rotated=await f.request('POST','/api/v1/auth/refresh',{mode:'token',refreshToken:native.data.refreshToken});
+ assert.equal(rotated.data.demo,true);
+ assert.equal((await f.request('GET','/api/v1/transactions',undefined,f.auth(rotated))).data.total,1);
+ f.advance(9000);
+ assert.equal((await f.request('POST','/api/v1/auth/refresh',{mode:'token',refreshToken:rotated.data.refreshToken})).status,401);
+});
+
+test('disabled public test login issues no session', async t=>{
+ const f=await fixture(t,{enableTestAccounts:false});
+ const body={username:'test',password:demoPassword};
+ for(const mode of ['cookie','token']){
+  const result=await f.request('POST','/api/v1/auth/login',{...body,mode},{Origin:'http://localhost'});
+  assert.equal(result.status,403);
+  assert.equal(result.data.error.code,'TEST_DISABLED');
+  assert.equal(result.headers['set-cookie'],undefined);
+ }
+ assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM api_sessions').get().count,0);
+ assert.equal((await f.login()).data.role,'user');
+});
+
+test('an enabled public demo requires a configured password', ()=>{
+ const db=openDatabase(':memory:');
+ try {
+  assert.throws(()=>createApp({db,enableTestAccounts:true,testAccountPassword:''}),/TEST_ACCOUNT_PASSWORD/);
+ } finally { db.close(); }
+});
+
+test('enabled public test logins have an independent per-address rate limit', async t=>{
+ const f=await fixture(t,{enableTestAccounts:true});
+ const loginTest=()=>f.request('POST','/api/v1/auth/login',{username:'test',password:demoPassword,mode:'token'});
+ for(let i=0;i<6;i++)assert.equal((await loginTest()).status,200);
+ const limited=await loginTest();
+ assert.equal(limited.status,429);
+ assert.equal(limited.data.error.code,'RATE_LIMITED');
+ assert.equal(limited.headers['retry-after'],'900');
+ assert.equal((await f.login()).data.role,'user');
+ f.advance(15*60000);
+ assert.equal((await loginTest()).status,200);
+});
 test('web and native clients share transactions, cents-based statistics and pagination',async t=>{const f=await fixture(t),native=await f.login(),web=await f.login('alice','cookie'),cookie=web.headers['set-cookie'].map(v=>v.split(';')[0]).join('; '),webHeaders={Cookie:cookie,Origin:'http://localhost','X-CSRF-Token':web.data.csrfToken,'Idempotency-Key':randomUUID()};assert.equal(web.data.accessToken,undefined);assert.match(web.headers['set-cookie'][0],/HttpOnly.*SameSite=Strict/);const row=transaction();assert.equal((await f.request('POST','/api/v1/transactions',row,webHeaders)).status,201);const other=[transaction({kind:'income',cents:100000,category:'salary'}),transaction({kind:'refund',cents:250}),transaction({kind:'transfer',cents:50000,category:''})];for(const o of other)assert.equal((await f.request('POST','/api/v1/transactions',o,f.write(native))).status,201);const list=await f.request('GET','/api/v1/transactions?limit=2&page=1',undefined,f.auth(native));assert.equal(list.data.total,4);assert.equal(list.data.hasMore,true);assert.equal(list.data.items.length,2);assert.equal((await f.request('GET','/api/v1/transactions?kind=refund',undefined,f.auth(native))).data.items.length,1);const stats=await f.request('GET','/api/v1/statistics?start=2026-11-01&end=2026-11-30&period=day',undefined,f.auth(native));assert.equal(stats.data.totals.income,100000);assert.equal(stats.data.totals.expense,1000);assert.equal(stats.data.totals.net,99000);assert.equal(stats.data.expenseGroups[0].name,'餐饮');assert.equal((await f.request('GET','/api/v1/snapshot',undefined,{Cookie:cookie})).data.data.records.length,4);});
 test('idempotency, version conflicts, atomic batches and per-user isolation',async t=>{const f=await fixture(t),a=await f.login(),b=await f.login('bob'),row=transaction(),key=randomUUID();const first=await f.request('POST','/api/v1/transactions',row,f.write(a,key)),again=await f.request('POST','/api/v1/transactions',row,f.write(a,key));assert.equal(first.status,201);assert.equal(again.headers['idempotency-replayed'],'true');assert.equal((await f.request('GET','/api/v1/transactions',undefined,f.auth(a))).data.total,1);assert.equal((await f.request('POST','/api/v1/transactions',{...row,cents:100},f.write(a,key))).status,409);assert.equal((await f.request('GET','/api/v1/transactions/'+row.id,undefined,f.auth(b))).status,404);assert.equal((await f.request('GET','/api/v1/transactions?userId=alice',undefined,f.auth(b))).data.total,0);const changed=await f.request('PATCH','/api/v1/transactions/'+row.id,{version:1,cents:1500},f.write(a));assert.equal(changed.data.data.version,2);const conflict=await f.request('PATCH','/api/v1/transactions/'+row.id,{version:1,cents:2000},f.write(a));assert.equal(conflict.status,409);assert.equal(conflict.data.error.code,'VERSION_CONFLICT');assert.equal(conflict.data.error.details.current.cents,1500);const valid=transaction(),invalid=transaction({category:'missing'});assert.equal((await f.request('POST','/api/v1/batch',{operations:[{entity:'transaction',action:'create',id:valid.id,data:valid},{entity:'transaction',action:'create',id:invalid.id,data:invalid}]},f.write(a))).status,400);assert.equal((await f.request('GET','/api/v1/transactions/'+valid.id,undefined,f.auth(a))).status,404);assert.equal((await f.request('POST','/api/v1/transactions',transaction(),f.auth(a))).status,400);});
 test('incremental sync preserves tombstones and fixed page bounds; deleted records can be restored',async t=>{const f=await fixture(t),a=await f.login(),base=(await f.request('GET','/api/v1/snapshot',undefined,f.auth(a))).data.cursor,row=transaction();await f.request('POST','/api/v1/transactions',row,f.write(a));await f.request('PATCH','/api/v1/transactions/'+row.id,{version:1,note:'改过'},f.write(a));const del=await f.request('DELETE','/api/v1/transactions/'+row.id,{version:2},f.write(a));assert.equal(del.data.data.deleted,true);const first=await f.request('GET',`/api/v1/sync?cursor=${base}&limit=1`,undefined,f.auth(a));assert.equal(first.data.changes.length,1);assert.equal(first.data.hasMore,true);const extra=transaction();await f.request('POST','/api/v1/transactions',extra,f.write(a));let cursor=first.data.nextCursor,events=[...first.data.changes],more=true;while(more){const result=await f.request('GET',`/api/v1/sync?cursor=${cursor}&until=${first.data.until}&limit=1`,undefined,f.auth(a));events.push(...result.data.changes);cursor=result.data.nextCursor;more=result.data.hasMore;}assert.equal(events.length,3);assert.equal(events.at(-1).data.deleted,true);assert.equal((await f.request('GET',`/api/v1/sync?cursor=${cursor}`,undefined,f.auth(a))).data.changes[0].id,extra.id);assert.equal((await f.request('POST','/api/v1/transactions/'+row.id+'/restore',{version:3},f.write(a))).data.data.version,4);assert.equal((await f.request('GET','/api/v1/transactions/'+row.id,undefined,f.auth(a))).status,200);});
@@ -26,6 +150,43 @@ test('the published page supports text imports without an Excel parser', async t
   assert.match(page.data, /id="file-input" accept="\.csv,\.tsv,\.json"/);
   assert.doesNotMatch(page.data, /xlsx|SheetJS/i);
   assert.equal((await f.request('GET', '/vendor/xlsx.full.min.js')).status, 404);
+});
+
+test('offline entries recreate missing categories atomically and reuse a matching category', async t => {
+ const f=await fixture(t);
+ const login=await f.login();
+ const authenticate=f.auth(login);
+ const deleted=await f.request('DELETE','/api/v1/categories/food',{version:1},f.write(login));
+ assert.equal(deleted.status,200);
+ const row=transaction({category:'food'});
+ assert.equal((await f.request('POST','/api/v1/transactions',row,f.write(login))).status,400);
+ const input={...row,categorySnapshot:{name:'餐饮 / 正餐',type:'expense'}};
+ const headers=f.write(login);
+ const created=await f.request('POST','/api/v1/transactions',input,headers);
+ assert.equal(created.status,201);
+ const category=created.data.data.category;
+ assert.notEqual(category,'food');
+ assert.equal((await f.request('POST','/api/v1/transactions',input,headers)).headers['idempotency-replayed'],'true');
+ const oldQueueEntry=await f.request('POST','/api/v1/transactions',{...transaction(),categorySnapshot:null},f.write(login));
+ assert.equal(oldQueueEntry.status,201);
+ assert.equal(oldQueueEntry.data.data.category,category);
+ assert.equal((await f.request('GET','/api/v1/transactions',undefined,authenticate)).data.total,2);
+ assert.equal(f.db.prepare('SELECT deleted FROM categories_v1 WHERE user_id=? AND id=?').get('alice','food').deleted,1);
+ const list=await f.request('GET','/api/v1/categories',undefined,authenticate);
+ assert.deepEqual(list.data.items.filter(item=>item.name==='餐饮 / 正餐').map(item=>item.id),[category]);
+});
+
+test('offline category creation rolls back with an invalid entry', async t => {
+ const f=await fixture(t);
+ const login=await f.login();
+ const row=transaction({cents:0,category:'not-on-server',categorySnapshot:{name:'自定义旧分类',type:'expense'}});
+ assert.equal((await f.request('POST','/api/v1/transactions',row,f.write(login))).status,400);
+ const list=await f.request('GET','/api/v1/categories',undefined,f.auth(login));
+ assert.ok(!list.data.items.some(item=>item.name==='自定义旧分类'));
+ const corrected=await f.request('POST','/api/v1/transactions',{...row,cents:100},f.write(login));
+ assert.equal(corrected.status,201);
+ const created=f.db.prepare('SELECT name FROM categories_v1 WHERE user_id=? AND id=?').get('alice',corrected.data.data.category);
+ assert.equal(created.name,'自定义旧分类');
 });
 
 test('HTTP cookie configuration is limited to local development', async t => {
@@ -273,7 +434,7 @@ test('database backup is private and contains a readable current snapshot', asyn
     env:{...process.env, DB_PATH:path.join(f.dir, 'app.sqlite')}, encoding:'utf8',
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(fs.statSync(destination).mode & 0o777, 0o600);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(destination).mode & 0o777, 0o600);
   const backup = new DatabaseSync(destination, {readOnly:true});
   try {
     assert.equal(backup.prepare('SELECT cents FROM transactions_v1 WHERE id=?').get(row.id).cents, row.cents);
@@ -433,11 +594,15 @@ test('mini-program local credentials and offline drafts are isolated by server a
   const {createClient, createOutbox} = await import('./clients/miniprogram/api.js');
   const one = createClient('https://ONE.example:443/');
   const two = createClient('https://two.example');
+  const underPath = createClient('https://ONE.example:443/simple-g/');
   assert.equal(createClient('https://one.example'), one);
+  assert.equal(createClient('https://one.example/simple-g'), underPath);
+  assert.equal(underPath.baseUrl, 'https://one.example/simple-g');
   await one.setTokens({userId:'account', accessToken:'first-server'});
   await two.setTokens({userId:'account', accessToken:'second-server'});
   assert.equal(one.getTokens().accessToken, 'first-server');
   assert.equal(two.getTokens().accessToken, 'second-server');
+  assert.equal(underPath.getTokens(), null);
 
   const oneQueue = createOutbox(one, 'account');
   const twoQueue = createOutbox(two, 'account');
@@ -449,10 +614,19 @@ test('mini-program local credentials and offline drafts are isolated by server a
   assert.equal((await createOutbox(one, 'other-account').load()).length, 0);
   await assert.rejects(() => oneQueue.flush(), /其他账号/);
   assert.equal((await oneQueue.load()).length, 1);
+
+  await one.acceptTokens({userId:'temporary-account',demo:true,accessToken:'temporary-token'});
+  const temporaryQueue = createOutbox(one, 'temporary-account');
+  await temporaryQueue.enqueue(draft);
+  assert.equal((await temporaryQueue.load()).length, 1);
+  assert.ok(![...data].some(([key,value])=>key.includes('temporary-account')||JSON.stringify(value).includes('temporary-token')));
+  await one.setTokens(null);
+  await assert.rejects(() => temporaryQueue.flush(), /其他账号/);
 });
 
 test('OpenAPI documents required batch fields and guarded operation failures', () => {
   const spec = JSON.parse(fs.readFileSync('dist/openapi.json', 'utf8'));
+  assert.equal(new URL(spec.servers[0].url, 'https://example.org/simple-g/openapi.json').pathname, '/simple-g/api/v1');
   for (const code of ['409','413','415']) {
     assert.ok(spec.paths['/backups/restore'].post.responses[code]);
   }

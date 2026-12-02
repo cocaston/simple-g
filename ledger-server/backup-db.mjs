@@ -2,10 +2,11 @@ import {backup} from 'node:sqlite';
 import {chmod, mkdir, mkdtemp, open, realpath, rename, rm} from 'node:fs/promises';
 import path from 'node:path';
 import {openDatabase} from './db.mjs';
+import {config} from './config.mjs';
 
 const target=process.argv[2];
 if(!target)throw Error('用法：node backup-db.mjs /app/data/backups/suiji.sqlite');
-const original=path.resolve(process.env.DB_PATH||'./data/suiji.sqlite');
+const original=path.resolve(config.databasePath);
 const requested=path.resolve(target);
 if(requested===original)throw Error('备份路径不能覆盖正在使用的数据库');
 await mkdir(path.dirname(requested),{recursive:true,mode:0o700});

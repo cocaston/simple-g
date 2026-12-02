@@ -1,28 +1,39 @@
 随记服务器版 3.0.0 · 统一 API v1
 
 一、运行
-在项目的 ledger-server 目录执行：
+在项目的 ledger-server 目录执行。可复制 .env.example 为 .env 调整配置；本机试用可直接使用模板默认值。
   docker compose build
   docker compose run --rm ledger node admin.mjs create-user
 按终端提示设置用户名和密码（12–128 个字符，密码不显示）。
   docker compose up -d
 本机打开 http://localhost:4180；接口文档为 http://localhost:4180/docs.html 。
-没有默认账号、密码或固定 Token。账号需要由你初始化。
+正式账号需要由你初始化。公开测试账号默认关闭。独立演示站可在本地 .env 设置 ENABLE_TEST_ACCOUNTS=true，并通过 TEST_ACCOUNT_PASSWORD 提供 12–128 字符的口令，然后重新创建容器。演示用户名为 test。
+测试账号每次登录获得独立的空账本。测试账目只存在于服务器内存，退出、会话到期或重启后丢弃。会话最长 30 分钟，最多可保留 100 笔账目、40 个分类和 500 条变更。测试账号无法管理密码、设备或备份。每个来源 IP 每 15 分钟最多开启 6 个测试会话，全站最多 64 个活跃测试会话。
+如已有名为 test 的正式账号，请在升级前迁移或更改其用户名，以保留登录入口。
+
+创建管理员（在部署目录的交互式终端执行）：
+  docker compose exec ledger node admin.mjs create-admin
+按提示设置独立用户名和密码，密码输入两遍且不会回显。数据库只保存加盐的 scrypt 哈希。使用自己的管理员账号登录后，点击「用户管理」，可查看、创建、停用及恢复普通账号。停用会撤销现有会话。管理员无法通过用户管理读取其他人的账目或提升账号权限。只有具备服务器管理权限的人可以运行 create-admin。忘记密码可在服务器终端运行 reset-password。
 
 二、Linux 服务器
-复制 .env.example 为 .env，设置：
+在 ledger-server 目录复制 .env.example 为 .env，并按实际部署设置：
   APP_ORIGIN=https://你的真实域名
   COOKIE_SECURE=true
   CORS_ORIGINS=（只有独立浏览器前端有需要时才配置额外来源，逗号分隔）
   TRUSTED_PROXIES=（Node 所见的直接反向代理地址，可填写多个 IP，用逗号分隔）
+  ENABLE_TEST_ACCOUNTS=false
   LEDGER_HISTORY_DAYS=30
-在宿主机用 Caddy 或 Nginx 为域名提供 HTTPS，反向代理到 127.0.0.1:4180，保留原始 Host。参考 Caddyfile.example。
+  PORT=4180（Node 监听端口，容器健康检查使用同一端口）
+  PUBLISH_HOST=127.0.0.1、PUBLISH_PORT=4180（Docker 发布给宿主机的地址和端口）
+  DB_PATH=./data/suiji.sqlite（Docker 中请保持在挂载的 /app/data 目录下）
+模板也列出了 Token 有效期和 HTTP 超时。环境变量覆盖 .env；文件中未设置的项使用模板默认值。.env 已被 Git 忽略，更新后重建服务配置可执行 docker compose up -d，若代码也有变更则加 --build。
+在宿主机用 Caddy 或 Nginx 为域名提供 HTTPS，将流量转发到 PUBLISH_HOST 和 PUBLISH_PORT，保留原始 Host。Caddyfile.example 中的 SUIJI_SITE 和 SUIJI_UPSTREAM 由 Caddy 进程的配置提供。使用路径前缀部署时，反向代理转发前去掉该前缀，并把无末尾斜杠的网页入口重定向到带斜杠的入口。APP_ORIGIN 只填来源，手机和小程序的 API 基础地址包含路径前缀。
 应用只允许本机地址关闭 Secure Cookie。线上使用 HTTPS 和 COOKIE_SECURE=true。
 使用反向代理时，请让代理重建 X-Forwarded-For，并确认 TRUSTED_PROXIES 填写的是 Node 所见的代理地址。原生宿主机部署通常是 127.0.0.1；Docker 环境可能是容器所见的网桥网关。Caddy 默认丢弃不可信来源传入的转发头。直连客户端的转发头不会用于限流。
 本机访问须使用配置的 localhost:4180，不能随意替换 IP。手机或小程序接入部署后的 HTTPS 域名。
 
 三、数据库及升级
-SQLite 数据库位于命名卷 ledger-data 中。重建、停止或重启容器不会删除账目；不要执行 docker compose down -v，-v 会删除数据卷。
+SQLite 数据库默认位于命名卷 ledger-data 中。重建、停止或重启容器不会删除账目；不要执行 docker compose down -v，-v 会删除数据卷。
 3.0 首次启动会自动将旧服务器版每个账号的 JSON 账本迁移为逐笔账目和分类表，保留 id、金额、分类及账号。不重复迁移。升级前先备份整库。完成迁移后不要直接退回旧程序写入账本。
 旧的 ChatGPT Sites 网址仍是早期的浏览器本地存储版，并未更新成服务器版；可先导出 JSON，再登录新服务器导入。
 完整数据库备份：
@@ -38,6 +49,8 @@ SQLite 数据库位于命名卷 ledger-data 中。重建、停止或重启容器
 
 四、账号和多端
 网页端、小程序和手机共用 /api/v1。网页通过 Cookie 认证；原生客户端通过 Bearer 认证。业务接口一致。
+网页自动使用当前站点。小程序通过自己的配置向 createClient(baseUrl) 传入 HTTPS 地址，并在微信后台配置 request 合法域名。Android 在 android/server.local.properties 中填写 API 和模型下载地址，详见 android/README.md。
+发布开源源码时使用示例配置。实际部署文件、SSH 和签名私钥、SQLite 数据库及备份保存在仓库之外。客户端的 API 地址可被观察到，访问控制由服务端的身份验证和权限检查实现。日后若接入需要服务密钥的第三方接口，密钥仅通过宿主机权限受限的文件或 Compose secrets 提供给后端。
 同一账号各端使用同一个账本，不同账号数据隔离。没有开放注册；创建更多账号可再次执行 create-user。
 修改密码会撤销所有设备会话；忘记密码可执行：
   docker compose run --rm ledger node admin.mjs reset-password
@@ -51,11 +64,11 @@ Token 刷新、幂等、版本冲突和离线队列的完整说明见同目录�
   docker compose down
 健康检查会读取数据库；失败时返回 HTTP 503。测试使用独立 SQLite 文件，执行后会清理测试文件。
 无 Docker 的开发环境可使用 Node.js 24 或更新版本：npm test。
-运行服务前设置 APP_ORIGIN、COOKIE_SECURE 和可选 DB_PATH，然后 node admin.mjs create-user、npm start。
+直接运行 Node 时，启动、管理和备份命令共用 ledger-server/.env，环境变量优先。可用 SUIJI_ENV_FILE 指定另一份配置。按需设置 HOST、PORT、APP_ORIGIN、COOKIE_SECURE 和 DB_PATH，再执行 node admin.mjs create-user 和 npm start。
 
 六、接口文档和源码
 dist/openapi.json 为 OpenAPI 3.1 规范，dist/docs.html 为可浏览的文档页。
 scripts/build-openapi.mjs 可重新生成规范并同步小程序 SDK 副本。
-包内不包含测试账号、测试数据库、真实密码或服务器密钥。
+正式账号密码由管理员在终端设置，服务器只在数据库中保存密码哈希。
 网页可导入 CSV、TSV 和随记 JSON 备份，支持导出 CSV 与 JSON。CSV 可用 Excel 打开。
 

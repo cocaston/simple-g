@@ -75,7 +75,7 @@ export class SuijiClient {
   return result;
  }
  acceptTokens(value,generation=this.generation){
-  return this.updateTokens({accessToken:value.accessToken,refreshToken:value.refreshToken,userId:value.userId,sessionId:value.sessionId},generation,value.csrfToken||'');
+  return this.updateTokens({accessToken:value.accessToken,refreshToken:value.refreshToken,userId:value.userId,sessionId:value.sessionId,...(value.demo===true?{demo:true}:{})},generation,value.csrfToken||'');
  }
  async refresh(expectedUserId){
   if(this.refreshing)return this.refreshing;

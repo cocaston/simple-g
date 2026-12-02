@@ -5,14 +5,23 @@ services:
     restart: unless-stopped
     init: true
     ports:
-      - "127.0.0.1:4180:4180"
+      - "${PUBLISH_HOST:-127.0.0.1}:${PUBLISH_PORT:-4180}:${PORT:-4180}"
     environment:
-      APP_ORIGIN: ${APP_ORIGIN:-http://localhost:4180}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
-      CORS_ORIGINS: ${CORS_ORIGINS:-}
-      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
-      LEDGER_HISTORY_DAYS: ${LEDGER_HISTORY_DAYS:-30}
-      DB_PATH: /app/data/suiji.sqlite
+      HOST: ${CONTAINER_BIND_HOST:-0.0.0.0}
+      PORT: ${PORT:-4180}
+      APP_ORIGIN:
+      COOKIE_SECURE:
+      CORS_ORIGINS:
+      TRUSTED_PROXIES:
+      ENABLE_TEST_ACCOUNTS:
+      TEST_ACCOUNT_PASSWORD:
+      LEDGER_HISTORY_DAYS:
+      DB_PATH:
+      ACCESS_TOKEN_TTL_SECONDS:
+      REFRESH_TOKEN_TTL_SECONDS:
+      HTTP_REQUEST_TIMEOUT_MS:
+      HTTP_HEADERS_TIMEOUT_MS:
+      HTTP_KEEP_ALIVE_TIMEOUT_MS:
     volumes:
       - ledger-data:/app/data
     read_only: true

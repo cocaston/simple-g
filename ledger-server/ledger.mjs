@@ -122,6 +122,24 @@ export function applyOperations(db,user,operations,when=new Date().toISOString()
  events.push(writeEntity(db,user,entity,{...next,version:(previous?.version||0)+1,updatedAt:when,deleted:false}));
  }catch(e){e.details={...e.details,operationIndex:i};throw e;}}
  return{events,cursor:currentCursor(db,user)};}
+export function createTransaction(db,user,input,when){
+ const entry={entity:'transaction',action:'create',id:input.id,data:input};
+ if(input.categorySnapshot===undefined||input.kind==='transfer'||typeof input.category!=='string'||!identifier(input.category)){
+  return applyOperations(db,user,[entry],when);
+ }
+ const original=db.prepare('SELECT name,type,deleted FROM categories_v1 WHERE user_id=? AND id=?').get(user,input.category);
+ if(original&&!original.deleted)return applyOperations(db,user,[entry],when);
+ const snapshot=input.categorySnapshot??original;
+ if(!snapshot)return applyOperations(db,user,[entry],when);
+ let category;
+ try{category=checkCategory({name:snapshot.name,type:snapshot.type});}
+ catch(error){throw problem('INVALID_TRANSACTION',error.message);}
+ const match=db.prepare('SELECT id FROM categories_v1 WHERE user_id=? AND name=? AND type=? AND deleted=0').get(user,category.name,category.type);
+ const id=match?.id??randomUUID();
+ entry.data={...input,category:id};
+ const operations=match?[entry]:[{entity:'category',action:'create',id,data:category},entry];
+ return applyOperations(db,user,operations,when);
+}
 export function queryTransactions(db,user,query){const where=['user_id=?','deleted=0'],args=[user];const add=(clause,value)=>{where.push(clause);args.push(value);};const start=query.get('start'),end=query.get('end');if(start&&!validDate(start)||end&&!validDate(end)||start&&end&&start>end)throw problem('INVALID_DATE_RANGE','日期范围无效');if(start)add('date>=?',start);if(end)add('date<=?',end);const kind=query.get('kind');if(kind){if(!['income','expense','refund','transfer'].includes(kind))throw problem('INVALID_KIND','收支类型无效');add('kind=?',kind);}if(query.get('category'))add('category=?',query.get('category'));const q=query.get('q');if(q){if(q.length>200)throw problem('INVALID_SEARCH','搜索词过长');add('instr(lower(note),lower(?))>0',q);}return{where:where.join(' AND '),args};}
 export function listTransactions(db,user,query){const filters=queryTransactions(db,user,query),limit=integer(query.get('limit')||'50',1,200,'limit'),page=integer(query.get('page')||'1',1,100000,'page');const total=db.prepare(`SELECT COUNT(*) AS count FROM transactions_v1 WHERE ${filters.where}`).get(...filters.args).count;const items=db.prepare(`SELECT * FROM transactions_v1 WHERE ${filters.where} ORDER BY date DESC,id DESC LIMIT ? OFFSET ?`).all(...filters.args,limit,(page-1)*limit).map(r=>decode(r,'transaction'));return{items,total,page,limit,hasMore:page*limit<total};}
 export function integer(v,min,max,name){if(!/^\d+$/.test(String(v))||!Number.isSafeInteger(Number(v))||Number(v)<min||Number(v)>max)throw problem('INVALID_PARAMETER',`${name} 参数无效`);return Number(v);}

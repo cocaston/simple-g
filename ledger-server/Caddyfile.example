@@ -1,5 +1,4 @@
-# 将 ledger.example.com 改为真实域名，DNS 指向服务器。
-# Caddy 在宿主机运行时使用此配置，自动申请 HTTPS 证书。
-ledger.example.com {
-    reverse_proxy 127.0.0.1:4180
+# 为 Caddy 进程设置 SUIJI_SITE 和 SUIJI_UPSTREAM。域名须指向服务器。
+{$SUIJI_SITE:ledger.example.com} {
+    reverse_proxy {$SUIJI_UPSTREAM:127.0.0.1:4180}
 }
