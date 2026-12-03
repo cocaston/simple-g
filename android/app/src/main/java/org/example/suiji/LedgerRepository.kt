@@ -1,238 +1,442 @@
 package org.example.suiji
 
 import android.content.Context
+import android.net.ConnectivityManager
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.IOException
+import java.time.Instant
+import java.time.ZoneId
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
-internal class LedgerRepository(context: Context) {
+internal class LedgerRepository private constructor(private val context: Context) {
     private val vault = Vault(context)
     private val api = LedgerApi(vault)
-    private var queue = emptyList<Pending>()
+    private val lock = Any()
+    private val accountGate = Any()
+    private val worker = Executors.newSingleThreadExecutor()
+    private val requested = AtomicBoolean()
+    private val changes = CopyOnWriteArrayList<() -> Unit>()
+    private var book: LocalLedger? = null
     private var categoryIcons = JSONObject()
-    val session get() = api.session
-    val pending get() = queue.toList()
-    var categories = emptyList<Category>()
-        private set
+    private var needsLogin = false
 
-    fun restore(): Session? = api.restore()?.also(::loadAccount)
-    fun login(username: String, password: String): Session = api.login(username, password).also(::loadAccount)
+    fun observe(action: () -> Unit) { changes.add(action) }
+    fun stopObserving(action: () -> Unit) { changes.remove(action) }
+    private fun notifyChange() { changes.forEach { it() } }
 
-    private fun loadAccount(session: Session) {
-        queue = emptyList()
-        categories = emptyList()
-        categoryIcons = JSONObject()
-        if (session.demo) return
-        queue = vault.read(vault.accountFile("queue", session.userId))?.array("items")?.objects()?.map(Pending::read).orEmpty()
-        categoryIcons = vault.read(vault.accountFile("category-icons", session.userId)) ?: JSONObject()
-        categories = vault.read(vault.accountFile("categories", session.userId))?.let(::readCategories).orEmpty()
-        val enriched = queue.map { draft ->
-            if (draft.recoverCategory || draft.categorySnapshot != null) draft
-            else draft.copy(categorySnapshot = snapshotCategory(draft.entry.category))
-        }
-        if (enriched != queue) saveQueue(enriched)
+    fun restore(): Session? = synchronized(accountGate) {
+        val current = synchronized(lock) { book?.owner }
+        current ?: api.restore()?.also(::openAccount)
     }
 
-    fun logout(): Boolean = api.logout().also {
-        queue = emptyList()
-        categories = emptyList()
-        categoryIcons = JSONObject()
+    fun login(username: String, password: String): Session = synchronized(accountGate) {
+        api.login(username, password).also(::openAccount)
     }
 
-    private fun saveQueue(items: List<Pending>) {
-        val account = session ?: throw LoginRequired("请先登录")
-        if (!account.demo) vault.write(vault.accountFile("queue", account.userId),
-            json("items" to JSONArray(items.map(Pending::body))))
-        queue = items
-    }
-
-    data class SaveResult(val message: String, val entry: Entry? = null)
-
-    fun saveNew(entry: Entry, fallback: CategorySnapshot? = null, onQueued: (Pending) -> Unit = {}): SaveResult {
-        require(queue.size < 100) { "待同步的账目已达 100 笔，请先同步" }
-        val draft = Pending(entry, UUID.randomUUID().toString(),
-            snapshotCategory(entry.category) ?: fallback, recoverCategory = entry.category.isNotBlank())
-        saveQueue(queue + draft)
-        onQueued(draft)
-        return try {
-            var saved: Entry? = null
-            val problem = syncPending { if (it.id == entry.id) saved = it }[entry.id]
-            if (problem == null) SaveResult("已记一笔", saved)
-            else SaveResult("已加入待同步队列 · $problem")
-        } catch (_: IOException) {
-            SaveResult("已加入待同步队列，联网后会重试")
-        } catch (error: ApiFailure) {
-            SaveResult("已加入待同步队列 · ${error.message}")
-        }
-    }
-
-    fun syncPending(onSaved: (Entry) -> Unit = {}): Map<String, String> =
-        syncPendingEntries(queue, { onSaved(submitPending(it)) }, ::discardPending)
-
-    private fun snapshotCategory(id: String): CategorySnapshot? =
-        categories.firstOrNull { it.id == id }?.let { CategorySnapshot(it.name, it.type) }
-
-    private fun submitPending(draft: Pending): Entry =
+    private fun openAccount(session: Session) = synchronized(lock) {
+        if (book?.owner?.userId == session.userId) return@synchronized
+        val local = LocalLedger(vault, session)
         try {
-            postPending(draft)
-        } catch (error: ApiFailure) {
-            if (draft.recoverCategory || draft.entry.category.isBlank() ||
-                error.status != 400 || error.code != "INVALID_TRANSACTION") throw error
-            // Try the old request first so an unconfirmed write can still replay after an upgrade.
-            val upgraded = draft.copy(recoverCategory = true)
-            saveQueue(queue.map { if (it.entry.id == draft.entry.id) upgraded else it })
-            postPending(upgraded)
-        }
-
-    private fun postPending(draft: Pending): Entry {
-        return try {
-            val response = api.call("POST", "/transactions", draft.requestBody(), draft.key)
-            Entry.read(response.getJSONObject("data"))
-        } catch (error: ApiFailure) {
-            if (error.status != 409 || error.code != "ID_EXISTS") throw error
-            val existing = try {
-                val response = api.call("GET", "/transactions/${LedgerApi.encode(draft.entry.id)}")
-                Entry.read(response.getJSONObject("data"))
-            } catch (check: ApiFailure) {
-                if (check.status == 404 && check.code == "NOT_FOUND") throw error
-                throw check
+            if (!session.demo && !local.migrated) {
+                val categories = vault.read(vault.accountFile("categories", session.userId))?.array("items")?.objects().orEmpty()
+                val entries = vault.read(vault.accountFile("queue", session.userId))?.array("items")?.objects()?.map(Pending::read).orEmpty()
+                local.transaction {
+                    local.apply(categories.map { LedgerRecord("category", it.getString("id"), it) })
+                    entries.forEach { draft ->
+                        val cat = categories.firstOrNull { it.optString("id") == draft.entry.category }?.let(Category::read)
+                        local.enqueue(newEntryChange(if (draft.categorySnapshot == null && cat != null) {
+                            draft.copy(categorySnapshot = CategorySnapshot(cat.name, cat.type))
+                        } else draft))
+                    }
+                    local.markMigrated()
+                }
+                vault.delete(vault.accountFile("queue", session.userId))
+                vault.delete(vault.accountFile("categories", session.userId))
             }
-            val saved = existing.copy(version = 0, createdAt = draft.entry.createdAt)
-            if (saved == draft.entry) return existing
-            if (!draft.recoverCategory || draft.categorySnapshot == null ||
-                saved.copy(category = draft.entry.category) != draft.entry) throw error
-            loadCategories()
-            if (snapshotCategory(existing.category) != draft.categorySnapshot) throw error
-            existing
+            categoryIcons = if (session.demo) JSONObject() else
+                vault.read(vault.accountFile("category-icons", session.userId)) ?: JSONObject()
+            book?.close()
+            book = local
+            needsLogin = false
+        } catch (error: Exception) {
+            local.close()
+            throw error
         }
     }
 
-    fun discardPending(id: String) = saveQueue(queue.filter { it.entry.id != id })
-
-    fun loadCategories(): List<Category> {
-        val response = api.call("GET", "/categories")
-        categories = readCategories(response)
-        session?.takeUnless { it.demo }?.let { account ->
-            vault.write(vault.accountFile("categories", account.userId), response)
+    fun logout(): Boolean = synchronized(accountGate) {
+        synchronized(lock) {
+            book?.close()
+            book = null
+            categoryIcons = JSONObject()
+            needsLogin = false
         }
-        return categories
+        runCatching { LedgerSyncJob.cancel(context) }
+        api.logout()
     }
 
-    private fun readCategories(response: JSONObject) = response.array("items").objects().map(Category::read).map(::withCategoryIcons)
+    private fun active() = book ?: throw LoginRequired("请先登录")
+    private fun LedgerRecord.entry() = Entry.read(data)
+    private fun LedgerRecord.category() = Category.read(data).let { category ->
+        category.copy(icon = categoryIcons.optString(category.id),
+            parentIcon = categoryIcons.optString(groupIconKey(category.type, category.parentName)))
+    }
+
+    val categories: List<Category> get() = synchronized(lock) {
+        book?.let { local -> projectLedger(local.records(), local.outbox()).values
+            .filter { it.entity == "category" }.map { it.category() } }.orEmpty()
+    }
+
+    data class SyncState(val queued: Int = 0, val conflicts: List<LedgerConflict> = emptyList(), val needsLogin: Boolean = false)
+
+    val syncState: SyncState get() = synchronized(lock) {
+        val local = book ?: return@synchronized SyncState()
+        val pending = local.outbox()
+        val conflicts = pending.filter { it.problem != null }.map { change ->
+            val operation = change.operations.getOrElse(change.problemIndex) { change.operations.first() }
+            val related = relatedChanges(pending, change)
+            val all = related.flatMap(LedgerChange::operations)
+            val remote = local.record(operation.entity, operation.id)?.takeUnless(LedgerRecord::deleted)
+            val projected = projectLedger(listOfNotNull(remote), related)[operation.recordKey]
+            val copy = projected?.takeIf { it.entity == "transaction" }?.entry()
+            val sameRecord = all.all { it.recordKey == operation.recordKey }
+            val copyRequired = remote == null || operation.action == "create"
+            val allowLocal = sameRecord && if (copyRequired) copy != null else true
+            val intent = if (projected == null) operation.copy(action = "delete") else operation.copy(
+                data = projected.data,
+            )
+            LedgerConflict(change.key, requireNotNull(change.problem), intent, remote, allowLocal,
+                copy.takeIf { sameRecord && copyRequired }, related.map(LedgerChange::key))
+        }
+        SyncState(pending.size, conflicts, needsLogin)
+    }
+
+    private fun relatedChanges(pending: List<LedgerChange>, first: LedgerChange): List<LedgerChange> {
+        val affected = first.affected
+        return pending.dropWhile { it.key != first.key }.filter { change ->
+            change.affected.any(affected::contains).also { related -> if (related) affected.addAll(change.affected) }
+        }
+    }
+
+    fun resolveConflict(conflict: LedgerConflict, useLocal: Boolean) {
+        synchronized(lock) {
+            val local = active()
+            val queue = local.outbox()
+            val failed = queue.find { it.key == conflict.key && it.problem != null } ?: return
+            val related = relatedChanges(queue, failed)
+            require(related.map(LedgerChange::key) == conflict.relatedKeys) { "本机修改有更新，请重新核对" }
+            val operation = conflict.local
+            val current = local.record(operation.entity, operation.id)?.takeUnless(LedgerRecord::deleted)
+            require(current?.version == conflict.remote?.version) { "云端版本又有更新，请重新核对" }
+            val retry = when {
+                !useLocal -> null
+                !conflict.canKeepLocal -> throw IllegalArgumentException("请先采用云端版本，再重新编辑")
+                conflict.localCopy != null -> {
+                    val copy = requireNotNull(conflict.localCopy).copy(id = newKey(), version = 0, createdAt = Instant.now())
+                    newEntryChange(Pending(copy, newKey(), snapshotCategory(copy.category), recoverCategory = copy.category.isNotBlank()))
+                }
+                else -> LedgerChange(newKey(), listOf(operation.copy(
+                    version = requireNotNull(current).version, action = if (operation.action == "delete") "delete" else "update",
+                )))
+            }
+            local.transaction {
+                related.forEach { local.remove(it.key) }
+                retry?.let(local::enqueue)
+            }
+        }
+        scheduleSync()
+    }
 
     private fun groupIconKey(type: String, name: String) = "/group/$type/$name"
+    private fun newKey() = UUID.randomUUID().toString()
+    private fun snapshotCategory(id: String) = categories.find { it.id == id }?.let { CategorySnapshot(it.name, it.type) }
 
-    private fun withCategoryIcons(category: Category) = category.copy(
-        icon = categoryIcons.optString(category.id),
-        parentIcon = categoryIcons.optString(groupIconKey(category.type, category.parentName)),
-    )
-
-    private fun setCategoryIcons(vararg choices: Pair<String, String>) {
-        val account = session ?: throw LoginRequired("请先登录")
-        val next = JSONObject(categoryIcons.toString())
-        for ((key, icon) in choices) {
-            if (icon.isEmpty()) next.remove(key) else next.put(key, icon)
+    fun saveNew(entry: Entry, fallback: CategorySnapshot? = null): Pending {
+        val draft = synchronized(lock) {
+            val value = entry.copy(createdAt = entry.createdAt ?: Instant.now())
+            val pending = Pending(value, newKey(), snapshotCategory(entry.category) ?: fallback, entry.category.isNotBlank())
+            active().enqueue(newEntryChange(pending))
+            pending
         }
-        if (!account.demo) vault.write(vault.accountFile("category-icons", account.userId), next)
-        categoryIcons = next
-        categories = categories.map(::withCategoryIcons)
+        scheduleSync()
+        return draft
+    }
+
+    private fun newEntryChange(draft: Pending): LedgerChange = LedgerChange(draft.key, listOf(
+        LedgerOperation("transaction", "create", draft.entry.id, draft.entry.localBody()),
+    ), create = draft)
+
+    private fun Entry.localBody() = body().apply { createdAt?.let { put("createdAt", it.toString()) } }
+
+    fun change(entry: Entry) = enqueue(LedgerOperation("transaction", "update", entry.id, entry.localBody(), entry.version))
+    fun remove(entry: Entry) = enqueue(LedgerOperation("transaction", "delete", entry.id, version = entry.version))
+
+    private fun enqueue(vararg operations: LedgerOperation) {
+        if (operations.isEmpty()) return
+        synchronized(lock) { active().enqueue(LedgerChange(newKey(), operations.toList())) }
+        scheduleSync()
     }
 
     fun createCategory(name: String, type: String, icon: String) {
-        val id = UUID.randomUUID().toString()
-        modify("category", "create", id, json("name" to name, "type" to type))
+        require(categories.none { it.name == name && it.type == type }) { "已存在同名分类" }
+        val id = newKey()
+        enqueue(LedgerOperation("category", "create", id, json("name" to name, "type" to type)))
         if (icon.isNotEmpty()) setCategoryIcons(id to icon)
     }
 
+    private fun categoryRename(category: Category, name: String) =
+        LedgerOperation("category", "update", category.id, json("name" to name, "type" to category.type), category.version)
+
     fun renameCategory(category: Category, name: String, icon: String) {
-        if (name != category.name) {
-            modify("category", "update", category.id, json("name" to name), category.version)
-        }
+        require(categories.none { it.id != category.id && it.name == name && it.type == category.type }) { "已存在同名分类" }
+        if (name != category.name) enqueue(categoryRename(category, name))
         if (icon != category.icon) setCategoryIcons(category.id to icon)
     }
 
     fun updateCategoryGroup(group: CategoryGroup, name: String, icon: String) {
-        val direct = group.direct
-        val operations = mutableListOf<JSONObject>()
-        if (direct != null && direct.name != name) {
-            operations.add(operation("category", "update", direct.id, json("name" to name), direct.version))
-        }
         if (name != group.name) {
-            group.children.forEach {
-                operations.add(operation("category", "update", it.id, json("name" to "$name / ${it.childName}"), it.version))
-            }
+            require(categories.none { it.type == group.type && it.parentName == name }) { "已存在同名大类" }
+            val operations = listOfNotNull(group.direct?.let { categoryRename(it, name) }) +
+                group.children.map { categoryRename(it, "$name / ${it.childName}") }
+            enqueue(*operations.toTypedArray())
         }
-        if (operations.isNotEmpty()) writeBatch(operations)
         if (icon != group.iconChoice || name != group.name && group.iconChoice.isNotEmpty()) {
-            val oldKey = groupIconKey(group.type, group.name)
-            val key = direct?.id ?: groupIconKey(group.type, name)
-            setCategoryIcons(oldKey to "", key to icon)
+            setCategoryIcons(groupIconKey(group.type, group.name) to "", (group.direct?.id ?: groupIconKey(group.type, name)) to icon)
         }
     }
 
     fun deleteCategory(category: Category, replacement: String?) {
-        modify("category", "delete", category.id, version = category.version, replacement = replacement)
+        synchronized(lock) {
+            val local = active()
+            val usage = projectLedger(local.records() + local.entriesInCategory(category.id), local.outbox())
+                .values.filter { it.entity == "transaction" && it.data.optString("category") == category.id }
+            if (usage.isNotEmpty() && replacement == null) {
+                throw ApiFailure(409, "CATEGORY_IN_USE", "该分类仍有账目，请选择迁移到的分类")
+            }
+            local.enqueue(LedgerChange(newKey(), listOf(LedgerOperation("category", "delete", category.id,
+                version = category.version, replacement = replacement)), alsoAffected = usage.mapTo(mutableSetOf(), LedgerRecord::key)))
+        }
+        scheduleSync()
+    }
+
+    private fun setCategoryIcons(vararg choices: Pair<String, String>) = synchronized(lock) {
+        val owner = active().owner
+        val next = JSONObject(categoryIcons.toString())
+        for ((key, icon) in choices) {
+            if (icon.isEmpty()) next.remove(key) else next.put(key, icon)
+        }
+        if (!owner.demo) vault.write(vault.accountFile("category-icons", owner.userId), next)
+        categoryIcons = next
     }
 
     data class EntryPage(val items: List<Entry>, val hasMore: Boolean)
+    data class PageData(val ledger: EntryPage, val statistics: JSONObject, val trend: JSONObject, val awaitingFirstSync: Boolean)
 
-    fun entries(query: LedgerQuery, page: Int): EntryPage {
-        val result = api.call("GET", "/transactions", parameters=query.params() + mapOf("page" to page.toString(), "limit" to "40"))
-        return EntryPage(result.array("items").objects().map(Entry::read), result.optBoolean("hasMore"))
+    fun entries(query: LedgerQuery, page: Int) = synchronized(lock) {
+        val local = active()
+        entryPage(query, page, projectLedger(local.records(query.month.atDay(1), query.month.atEndOfMonth()), local.outbox()).values)
     }
 
-    fun stats(query: LedgerQuery, period: String = "day", level: String = "parent"): JSONObject {
-        val params = query.params() + mapOf("period" to period, "level" to level)
-        val range = if (period == "month") params + ("start" to query.month.minusMonths(11).atDay(1).toString()) else params
-        return api.call("GET", "/statistics", parameters=range)
+    fun page(query: LedgerQuery, period: String, level: String, pages: Int): PageData = synchronized(lock) {
+        val local = active()
+        val month = query.month
+        val start = if (period == "month") month.minusMonths(11) else month
+        val projected = projectLedger(local.records(start.atDay(1), month.atEndOfMonth()), local.outbox()).values
+        val cats = projected.filter { it.entity == "category" }.map { it.category() }
+        val all = projected.filter { it.entity == "transaction" }.map { it.entry() }
+            .filter { it.date >= start.atDay(1) && it.date <= month.atEndOfMonth() }
+        val monthly = localStatistics(all.filter { it.date >= month.atDay(1) }, cats, "day", level)
+        val history = if (period == "month") localStatistics(all, cats, period, level) else monthly
+        PageData(entryPage(query, 1, projected, pages * 40), monthly, history, local.cursor == null && all.isEmpty())
     }
 
-    fun change(entry: Entry) {
-        modify("transaction", "update", entry.id, entry.body(), entry.version)
+    private fun entryPage(query: LedgerQuery, page: Int, records: Collection<LedgerRecord>, size: Int = 40): EntryPage {
+        val values = records.asSequence().filter { it.entity == "transaction" }.map { it.entry() }.filter(query::matches)
+            .toList().inTimelineOrder(ZoneId.systemDefault())
+        return EntryPage(values.drop((page - 1) * size).take(size), values.size > page * size)
     }
 
-    fun remove(entry: Entry) {
-        modify("transaction", "delete", entry.id, version = entry.version)
+    fun scheduleSync() {
+        val owner = synchronized(lock) { book?.owner } ?: return
+        if (!owner.demo) runCatching { LedgerSyncJob.schedule(context) }
+        requestSync()
     }
 
-    private fun operation(entity: String, action: String, id: String, data: JSONObject? = null,
-        version: Int? = null, replacement: String? = null,
-    ) = json("entity" to entity, "action" to action, "id" to id).apply {
-        if (data != null) put("data", data)
-        if (version != null) put("version", version)
-        if (replacement != null) put("replacementId", replacement)
-    }
-
-    private fun modify(entity: String, action: String, id: String, data: JSONObject? = null, version: Int? = null, replacement: String? = null) {
-        writeBatch(listOf(operation(entity, action, id, data, version, replacement)))
-    }
-
-    private fun writeBatch(operations: List<JSONObject>) {
-        api.call("POST", "/batch", json("operations" to JSONArray(operations)), UUID.randomUUID().toString())
-    }
-}
-
-internal fun syncPendingEntries(
-    pending: List<Pending>,
-    submit: (Pending) -> Unit,
-    remove: (String) -> Unit,
-): Map<String, String> {
-    val rejected = mutableMapOf<String, String>()
-    for (draft in pending) {
-        try {
-            submit(draft)
-        } catch (error: ApiFailure) {
-            val canContinue = when (error.status) {
-                400 -> error.code == "INVALID_TRANSACTION" || error.code == "INVALID_ID"
-                409 -> error.code == "ID_EXISTS" || error.code == "IDEMPOTENCY_CONFLICT"
-                else -> false
-            }
-            if (!canContinue) throw error
-            rejected[draft.entry.id] = error.message.orEmpty()
-            continue
+    fun requestSync() {
+        if (context.getSystemService(ConnectivityManager::class.java)?.activeNetwork == null) return
+        if (!requested.compareAndSet(false, true)) return
+        worker.execute {
+            requested.set(false)
+            sync()
         }
-        remove(draft.entry.id)
     }
-    return rejected
+
+    fun runScheduled(complete: (Boolean) -> Unit) {
+        worker.execute {
+            val retry = try {
+                val owner = restore()
+                owner != null && !owner.demo && sync()
+            } catch (_: Exception) { true }
+            complete(retry)
+        }
+    }
+
+    private fun sync(): Boolean {
+        val current = synchronized(lock) { book.takeUnless { needsLogin } } ?: return false
+        var changed = false
+        return try {
+            changed = pull(current)
+            var submitted = false
+            val blocked = mutableSetOf<String>()
+            val queue = synchronized(lock) { if (book === current) current.outbox() else emptyList() }
+            for (change in queue) {
+                if (change.problem != null || change.dependsOn(blocked)) {
+                    blocked.addAll(change.affected)
+                    continue
+                }
+                val present = synchronized(lock) { book === current && current.hasChange(change.key) }
+                if (!present) continue
+                submitted = true
+                try {
+                    val received = submit(current, change)
+                    synchronized(lock) {
+                        if (book === current) current.transaction {
+                            current.apply(received)
+                            current.remove(change.key)
+                        }
+                    }
+                } catch (error: ApiFailure) {
+                    if (error.status !in listOf(400, 404, 409, 410, 413) || error.code == "ACCOUNT_CHANGED") throw error
+                    synchronized(lock) {
+                        if (book === current) current.transaction {
+                            val index = error.details?.optInt("operationIndex", 0) ?: 0
+                            val op = change.operations.getOrNull(index)
+                            val latest = error.details?.optJSONObject("current")
+                            if (op != null && latest != null) current.apply(listOf(LedgerRecord(op.entity, op.id, latest)))
+                            current.revise(change.copy(problem = error.message ?: "同步失败", problemIndex = index))
+                        }
+                    }
+                    blocked.addAll(change.affected)
+                }
+                changed = true
+            }
+            if (submitted && pull(current)) changed = true
+            false
+        } catch (_: LoginRequired) {
+            synchronized(lock) { if (book === current) needsLogin = true }
+            changed = true
+            false
+        } catch (_: Exception) {
+            true
+        } finally {
+            if (changed) notifyChange()
+        }
+    }
+
+    private fun call(book: LocalLedger, method: String, path: String, body: JSONObject? = null, key: String? = null,
+        parameters: Map<String, String> = emptyMap(),
+    ): JSONObject = try {
+        api.call(method, path, body, key, parameters, expectedUser = book.owner.userId)
+    } catch (error: ApiFailure) {
+        if (error.code == "ACCOUNT_CHANGED") throw LoginRequired("会话账号已变化，请重新登录")
+        throw error
+    }
+
+    private fun pull(current: LocalLedger): Boolean {
+        val cursor = synchronized(lock) {
+            if (book !== current) return false
+            current.cursor
+        } ?: return snapshot(current)
+        var after = cursor
+        var until: Long? = null
+        var updated = false
+        try {
+            do {
+                val response = call(current, "GET", "/sync", parameters = buildMap {
+                    put("cursor", after.toString())
+                    until?.let { put("until", it.toString()) }
+                })
+                val next = response.getLong("nextCursor")
+                until = response.getLong("until")
+                val events = response.getJSONArray("changes").objects().map(LedgerRecord::read)
+                synchronized(lock) {
+                    if (book !== current) return false
+                    if (events.isNotEmpty() || next != after) current.apply(events, next)
+                }
+                updated = updated || events.isNotEmpty()
+                after = next
+            } while (response.optBoolean("hasMore"))
+        } catch (error: ApiFailure) {
+            if (error.code !in setOf("SYNC_RESET_REQUIRED", "INVALID_CURSOR")) throw error
+            return snapshot(current)
+        }
+        return updated
+    }
+
+    private fun snapshot(current: LocalLedger): Boolean {
+        val rows = mutableListOf<LedgerRecord>()
+        var cursor: Long? = null
+        var after: String? = null
+        do {
+            val response = call(current, "GET", "/snapshot", parameters = buildMap {
+                put("limit", "1000")
+                cursor?.let { put("cursor", it.toString()) }
+                after?.let { put("after", it) }
+            })
+            cursor = response.getLong("cursor")
+            val data = response.getJSONObject("data")
+            data.getJSONArray("categories").objects().forEach { rows += LedgerRecord("category", it.getString("id"), it) }
+            data.getJSONArray("records").objects().forEach { rows += LedgerRecord("transaction", it.getString("id"), it) }
+            after = response.optString("nextAfter").takeUnless { it == "null" || it.isBlank() }
+        } while (after != null)
+        synchronized(lock) {
+            if (book !== current) return false
+            current.apply(rows, cursor, replace = true)
+        }
+        return true
+    }
+
+    private fun submit(current: LocalLedger, change: LedgerChange): List<LedgerRecord> {
+        val draft = change.create
+        if (draft == null) {
+            val response = call(current, "POST", "/batch",
+                json("operations" to JSONArray(change.operations.map(LedgerOperation::body))), change.key)
+            return response.getJSONArray("events").objects().map(LedgerRecord::read)
+        }
+        val data = try {
+            call(current, "POST", "/transactions", draft.requestBody(), draft.key).getJSONObject("data")
+        } catch (error: ApiFailure) {
+            if (!draft.recoverCategory && error.code == "INVALID_TRANSACTION" && draft.entry.category.isNotBlank()) {
+                val next = change.copy(create = draft.copy(recoverCategory = true))
+                synchronized(lock) { if (book === current) current.revise(next) }
+                return submit(current, next)
+            }
+            if (error.code != "ID_EXISTS") throw error
+            val existing = try {
+                call(current, "GET", "/transactions/${LedgerApi.encode(draft.entry.id)}").getJSONObject("data")
+            } catch (missing: ApiFailure) {
+                if (missing.status == 404) throw error
+                throw missing
+            }
+            val comparable = Entry.read(existing).copy(version = 0, createdAt = draft.entry.createdAt)
+            if (comparable != draft.entry) {
+                if (!draft.recoverCategory || draft.categorySnapshot == null ||
+                    comparable.copy(category = draft.entry.category) != draft.entry) throw error
+                val cat = call(current, "GET", "/categories/${LedgerApi.encode(comparable.category)}").getJSONObject("data")
+                if (CategorySnapshot(cat.getString("name"), cat.getString("type")) != draft.categorySnapshot) throw error
+            }
+            existing
+        }
+        return listOf(LedgerRecord("transaction", draft.entry.id, data))
+    }
+
+    companion object {
+        @Volatile private var instance: LedgerRepository? = null
+        fun get(context: Context): LedgerRepository = instance ?: synchronized(this) {
+            instance ?: LedgerRepository(context.applicationContext).also { instance = it }
+        }
+    }
 }

@@ -65,7 +65,7 @@ class MainActivity : Activity() {
     private val connectivity by lazy { requireNotNull(getSystemService(ConnectivityManager::class.java)) }
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = runOnUiThread {
-            if (started && account != null) refresh()
+            if (started && account != null) repository.requestSync()
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) = runOnUiThread {
@@ -85,7 +85,16 @@ class MainActivity : Activity() {
     private var refreshQueued = false
     private var account: Session? = null
     private var categories = emptyList<Category>()
-    private var pending = emptyList<Pending>()
+    private var syncState = LedgerRepository.SyncState()
+    private var awaitingFirstSync = false
+    private val ledgerObserver: () -> Unit = { runOnUiThread { if (started && account != null) refresh() } }
+    private val foregroundSync = object : Runnable {
+        override fun run() {
+            if (!started) return
+            if (account != null) repository.requestSync()
+            page.postDelayed(this, 45_000)
+        }
+    }
     private var query = LedgerQuery(YearMonth.now())
     private var tab = Tab.LEDGER
     private var period = "day"
@@ -130,7 +139,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        repository = LedgerRepository(applicationContext)
+        repository = LedgerRepository.get(applicationContext)
         ledgerModel = LedgerModel(applicationContext)
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
@@ -149,6 +158,7 @@ class MainActivity : Activity() {
             if (restored != null) {
                 render()
                 refresh()
+                repository.scheduleSync()
             }
         })
     }
@@ -156,6 +166,9 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         started = true
+        repository.observe(ledgerObserver)
+        page.post(foregroundSync)
+        if (account != null) refresh()
         attemptedModelNetwork = null
         maybeDownloadModel()
         if (!registered) {
@@ -165,6 +178,8 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         started = false
+        repository.stopObserving(ledgerObserver)
+        page.removeCallbacks(foregroundSync)
         centeredNotice?.let(page::removeView)
         centeredNotice = null
         if (holdVoice.isHolding) holdVoice.cancel()
@@ -196,13 +211,11 @@ class MainActivity : Activity() {
         busy = true
         executor.execute {
             val result = try { Result.success(action()) } catch (error: Exception) { Result.failure(error) }
-            val currentCategories = repository.categories.toList()
-            val currentQueue = repository.pending
+            val local = runCatching { repository.categories to repository.syncState }.getOrNull()
             runOnUiThread {
                 if (isDestroyed || isFinishing) return@runOnUiThread
                 busy = false
-                categories = currentCategories
-                pending = currentQueue
+                local?.let { (cats, sync) -> categories = cats; syncState = sync }
                 val error = result.exceptionOrNull()
                 when {
                     error is LoginRequired -> {
@@ -337,6 +350,7 @@ class MainActivity : Activity() {
             tab = Tab.LEDGER
             render()
             refresh()
+            repository.scheduleSync()
         }, failure = { status.text = explain(it) })
     }
 
@@ -357,7 +371,8 @@ class MainActivity : Activity() {
         trendReport = null
         entries = emptyList()
         expandedBillDays.clear()
-        pending = emptyList()
+        syncState = LedgerRepository.SyncState()
+        awaitingFirstSync = false
         categories = emptyList()
         entriesPage = 1
         hasMore = false
@@ -366,34 +381,22 @@ class MainActivity : Activity() {
         loadMessage = ""
     }
 
-    private data class PageData(
-        val ledger: LedgerRepository.EntryPage, val statistics: JSONObject, val trend: JSONObject,
-        val syncProblem: String?,
-    )
-
     private fun refresh() {
         if (account == null) return
         if (busy) { refreshQueued = true; return }
         val selected = query
         val selectedPeriod = period
         val selectedLevel = level
-        perform({
-            val syncProblem = try {
-                repository.syncPending().values.firstOrNull()
-            } catch (error: ApiFailure) { error.message } catch (error: IOException) { explain(error) }
-            repository.loadCategories()
-            val monthly = repository.stats(LedgerQuery(selected.month), level = selectedLevel)
-            val trend = if (selectedPeriod == "day") monthly else repository.stats(LedgerQuery(selected.month), selectedPeriod, selectedLevel)
-            PageData(repository.entries(selected, 1), monthly, trend, syncProblem)
-        }, success = {
+        val pages = entriesPage
+        perform({ repository.page(selected, selectedPeriod, selectedLevel, pages) }, success = {
             if (query == selected && period == selectedPeriod && level == selectedLevel) {
                 entries = it.ledger.items
                 hasMore = it.ledger.hasMore
-                entriesPage = 1
                 ledgerLoaded = true
+                awaitingFirstSync = it.awaitingFirstSync
                 report = it.statistics
                 trendReport = it.trend
-                loadMessage = it.syncProblem.orEmpty()
+                loadMessage = ""
                 render(keepScroll = true)
             } else refreshQueued = true
         }, failure = {
@@ -477,7 +480,7 @@ class MainActivity : Activity() {
                 background = actionSurface(Color.TRANSPARENT, 14)
             })
         } else {
-            titleRow.addView(iconAction(LedgerIcon.SYNC, "刷新", false) { refresh() })
+            titleRow.addView(iconAction(LedgerIcon.SYNC, "刷新", false) { repository.scheduleSync(); refresh() })
         }
         root.addView(titleRow)
         val body = scrollContent(16)
@@ -660,12 +663,8 @@ class MainActivity : Activity() {
         val work = voiceWork ?: return
         val entry = work.entry ?: return
         if (account?.userId != work.user) return
-        perform({ repository.saveNew(entry, work.category) { item -> runOnUiThread { showQueuedVoice(work, item) } } }, success = { result ->
-            result.entry?.takeIf(query::matches)?.let { saved ->
-                entries = listOf(saved) + entries.filterNot { it.id == saved.id }
-            }
-            if (started && !query.matches(entry)) message(result.message)
-            render(keepScroll = true)
+        perform({ repository.saveNew(entry, work.category) }, success = { result ->
+            showQueuedVoice(work, result)
             refresh()
         }, failure = { discardVoice(work, explain(it)) })
     }
@@ -673,7 +672,7 @@ class MainActivity : Activity() {
     private fun showQueuedVoice(work: VoiceWork, item: Pending) {
         if (isFinishing || isDestroyed || voiceWork !== work || account?.userId != work.user) return
         voiceWork = null
-        pending = pending + item
+        item.entry.takeIf(query::matches)?.let { entries = listOf(it.copy(version = 1)) + entries.filterNot { previous -> previous.id == it.id } }
         if (tab == Tab.LEDGER && query == work.query) {
             val date = item.entry.date
             val month = YearMonth.from(date)
@@ -830,10 +829,10 @@ class MainActivity : Activity() {
         })
         menu.addView(row().apply {
             shortcut(this, LedgerIcon.SEARCH, "搜索账目") { filterDialog() }
-            shortcut(this, LedgerIcon.SYNC, if (pending.isEmpty()) "待同步" else "待同步 ${pending.size}") { pendingDialog() }
+            shortcut(this, LedgerIcon.SYNC, if (syncState.conflicts.isEmpty()) "同步" else "同步冲突 ${syncState.conflicts.size}") { pendingDialog() }
         })
         menu.space(20)
-        menu.addView(button("刷新账目") { dialog.dismiss(); refresh() })
+        menu.addView(button("刷新账目") { dialog.dismiss(); repository.scheduleSync(); refresh() })
         menu.space(8)
         menu.addView(button("离线记账模型") { dialog.dismiss(); showLedgerModel() })
         menu.space(8)
@@ -980,22 +979,22 @@ class MainActivity : Activity() {
             })
         }
         body.space(16)
-        if (pending.isNotEmpty()) {
-            body.addView(button("${pending.size} 笔待同步 · 查看") { pendingDialog() })
+        if (syncState.conflicts.isNotEmpty()) {
+            body.addView(button("${syncState.conflicts.size} 项同步冲突 · 查看") { pendingDialog() })
             body.space(8)
         }
         val selectedDay = query.day
         body.addView(label("帐单", 20f, Palette.ink, true).asHeading())
         body.space(12)
         val work = voiceWork?.takeIf { it.query == query }
-        val waiting = pending.filter { query.matches(it.entry) }.associateBy { it.entry.id }
-        val visible = (entries + waiting.values.map(Pending::entry)).distinctBy(Entry::id)
+        val visible = entries
         if (visible.isEmpty() && work == null) body.addView(card().apply {
             gravity = Gravity.CENTER
             space(8)
             val filtered = query.kind.isNotBlank() || query.category.isNotBlank() || query.search.isNotBlank()
             val empty = when {
                 !ledgerLoaded -> if (loadMessage.isBlank()) "正在加载账目" else "账目暂时不可用"
+                awaitingFirstSync -> "可先在本机记账，联网后载入云端账目"
                 filtered -> "没有符合条件的账目"
                 selectedDay != null -> "这一天还没有账目"
                 else -> "这个月还没有账目"
@@ -1036,8 +1035,7 @@ class MainActivity : Activity() {
                 }
                 group.forEachIndexed { index, entry ->
                     val time = entry.timeOnDate(zone)?.format(timeFormat)
-                    val queued = waiting[entry.id]?.takeIf { entry.version == 0 }
-                    addView(timelineRow(entryRow(entry, time, queued), time, !recognizing && index == 0, index == group.lastIndex))
+                    addView(timelineRow(entryRow(entry, time), time, !recognizing && index == 0, index == group.lastIndex))
                 }
             }
             val arrow = IconView(this, LedgerIcon.DOWN, Palette.muted)
@@ -1121,14 +1119,13 @@ class MainActivity : Activity() {
         })
     }
 
-    private fun entryRow(entry: Entry, time: String?, queued: Pending?): View {
+    private fun entryRow(entry: Entry, time: String?): View {
         val line = row().apply {
             minimumHeight = dp(60)
             setPadding(dp(4), dp(4), dp(4), dp(4))
             background = actionSurface(Palette.paper, 12)
         }
         val category = categories.find { it.id == entry.category }
-            ?: queued?.categorySnapshot?.let { Category(entry.category, it.name, it.type, version = 0) }
         val name = category?.shortName() ?: kinds[entry.kind].orEmpty()
         val icon = categoryIcon(category, entry.kind)
         val (tint, fill) = categoryColors(icon)
@@ -1138,8 +1135,9 @@ class MainActivity : Activity() {
         val title = if (entry.kind == "refund" && category != null) "$name · 退款" else name
         description.addView(label(title, 15f, Palette.ink, true))
         val parent = category?.takeIf { it.childName.isNotBlank() }?.parentName.orEmpty()
-        val pendingLabel = if (queued == null) "" else "待同步"
-        val detail = listOf(pendingLabel, parent, entry.note).filter(String::isNotBlank).joinToString(" · ")
+        val conflict = syncState.conflicts.find { it.local.entity == "transaction" && it.local.id == entry.id }
+        val conflictLabel = if (conflict == null) "" else "待核对"
+        val detail = listOf(conflictLabel, parent, entry.note).filter(String::isNotBlank).joinToString(" · ")
         if (detail.isNotBlank()) description.addView(label(detail, 12f, Palette.muted).apply {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -1150,9 +1148,9 @@ class MainActivity : Activity() {
         line.addView(label(amount, 16f, if (prefix == "+") Palette.green else Palette.ink, true).apply {
             useFixedWidthNumbers()
         })
-        line.contentDescription = listOf(time ?: "时间未记录", title, parent, entry.note, amount, pendingLabel)
+        line.contentDescription = listOf(time ?: "时间未记录", title, parent, entry.note, amount, conflictLabel)
             .filter(String::isNotBlank).joinToString("，")
-        line.asButton { if (queued == null) entryDialog(entry) else pendingDialog() }
+        line.asButton { if (conflict == null) entryDialog(entry) else conflictDialog(conflict) }
         return line
     }
 
@@ -1382,11 +1380,12 @@ class MainActivity : Activity() {
         }
         sheet = EntrySheet(this, existing, categories, query.day ?: LocalDate.now(), commit = { value, done ->
             if (busy) {
-                done("账目正在同步，请稍候再试")
+                done("本机正在处理上一项操作")
             } else {
                 perform({
                     if (existing == null) {
-                        repository.saveNew(value).message
+                        repository.saveNew(value)
+                        "已记一笔"
                     } else {
                         repository.change(value)
                         "账目已更新"
@@ -1598,21 +1597,62 @@ class MainActivity : Activity() {
 
     private fun pendingDialog() {
         val form = formBody()
-        if (pending.isEmpty()) form.addView(label("没有待同步账目", 15f, Palette.muted))
-        val dialog = AlertDialog.Builder(this).setTitle("待同步账目").setView(formScroll(form))
-            .setNegativeButton("关闭", null).setPositiveButton("立即同步") { _, _ -> refresh() }.create()
-        pending.forEach { draft ->
-            val entry = draft.entry
-            val line = row()
-            line.addView(label("${entry.date}  ¥${money(entry.cents)}\n${entry.note}", 14f), LinearLayout.LayoutParams(0, -2, 1f))
-            line.addView(button("移除") {
-                confirm("移除待同步账目", "移除本机待同步记录。如果服务器先前已接收账目，仍可在账目明细中找到它。") {
-                    perform({ repository.discardPending(entry.id) }, success = { dialog.dismiss(); render(); refresh() })
-                }
-            })
-            form.addView(line)
-            form.space(7)
+        val status = when {
+            syncState.needsLogin -> "重新登录同一账号后继续同步。"
+            syncState.queued == 0 -> "没有待同步的修改。"
+            else -> "${syncState.queued} 项修改已保存到本机。联网后会自动同步。"
         }
-        dialog.show()
+        form.addView(label(status, 14f, Palette.muted))
+        val dialog = AlertDialog.Builder(this).setTitle("同步").setView(formScroll(form))
+            .setNegativeButton("关闭", null).setPositiveButton(if (syncState.needsLogin) "重新登录" else "立即同步") { _, _ ->
+                if (syncState.needsLogin) logout() else repository.scheduleSync()
+            }.create()
+        syncState.conflicts.forEach { conflict ->
+            form.space(8)
+            val title = when (conflict.local.entity) {
+                "category" -> conflict.local.data?.optString("name").orEmpty().ifBlank { "分类修改" }
+                else -> conflict.local.data?.let { "${it.optString("date")} ¥${money(it.optLong("cents"))}" } ?: "删除账目"
+            }
+            form.addView(button("$title · 待核对") { dialog.dismiss(); conflictDialog(conflict) })
+        }
+        showDialog(dialog)
+    }
+
+    private fun conflictDialog(conflict: LedgerConflict) {
+        val form = formBody()
+        form.addView(label(conflict.message, 14f, Palette.muted))
+
+        fun describe(data: JSONObject): String {
+            if (conflict.local.entity == "category") return data.optString("name")
+            val category = categories.find { it.id == data.optString("category") }?.name.orEmpty()
+            return listOf(data.optString("date"), kinds[data.optString("kind")].orEmpty(),
+                "¥${money(data.optLong("cents"))}", category, data.optString("note"))
+                .filter(String::isNotBlank).joinToString(" · ")
+        }
+
+        val local = if (conflict.local.action == "delete") "删除" else conflict.local.data?.let(::describe).orEmpty()
+        val remote = conflict.remote?.data?.let(::describe) ?: "云端没有这条记录"
+        for ((title, value) in listOf("本机修改" to local, "云端记录" to remote)) {
+            form.space(12)
+            form.addView(label(title, 14f, Palette.ink, true).asHeading())
+            form.space(4)
+            form.addView(label(value, 15f, Palette.ink))
+        }
+        if (!conflict.canKeepLocal) {
+            form.space(12)
+            form.addView(label("可采用云端版本，再重新编辑。", 13f, Palette.muted))
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("核对同步冲突").setView(formScroll(form))
+            .setNegativeButton("稍后", null).setNeutralButton("采用云端", null).apply {
+                if (conflict.canKeepLocal) setPositiveButton(if (conflict.localCopy != null) "另存为新账目" else "采用本机", null)
+            }.create()
+        showDialog(dialog)
+        fun resolve(useLocal: Boolean) {
+            confirm("确认处理", if (useLocal) "按本机修改重新同步这条记录。" else "撤回这条记录及相关的本机更改。") {
+                perform({ repository.resolveConflict(conflict, useLocal) }, success = { dialog.dismiss(); refresh() })
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { resolve(false) }
+        if (conflict.canKeepLocal) dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { resolve(true) }
     }
 }

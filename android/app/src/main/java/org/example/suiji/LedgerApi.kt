@@ -7,7 +7,7 @@ import java.net.URL
 import java.net.URLEncoder
 import javax.net.ssl.HttpsURLConnection
 
-internal class ApiFailure(val status: Int, val code: String, message: String) : Exception(message)
+internal class ApiFailure(val status: Int, val code: String, message: String, val details: JSONObject? = null) : Exception(message)
 internal class LoginRequired(message: String) : Exception(message)
 
 /** Called on the repository's single background executor. */
@@ -17,7 +17,8 @@ internal class LedgerApi(private val vault: Vault, server: String = BuildConfig.
     var session: Session? = null
         private set
 
-    fun restore(): Session? {
+    @Synchronized fun restore(): Session? {
+        session?.let { return it }
         try {
             session = vault.read(loginFile)?.let(Session::read)?.takeUnless { it.demo }
             return session
@@ -27,7 +28,7 @@ internal class LedgerApi(private val vault: Vault, server: String = BuildConfig.
         }
     }
 
-    fun login(name: String, password: String): Session {
+    @Synchronized fun login(name: String, password: String): Session {
         val result = raw("POST", "/auth/login", json(
             "username" to name.trim(), "password" to password, "mode" to "token",
             "device" to ("Android " + Build.MODEL).take(100),
@@ -45,7 +46,7 @@ internal class LedgerApi(private val vault: Vault, server: String = BuildConfig.
         vault.delete(loginFile)
     }
 
-    fun logout(): Boolean {
+    @Synchronized fun logout(): Boolean {
         var revoked = true
         try {
             if (session != null) call("POST", "/auth/logout", JSONObject())
@@ -76,11 +77,12 @@ internal class LedgerApi(private val vault: Vault, server: String = BuildConfig.
         return updated
     }
 
-    fun call(
+    @Synchronized fun call(
         method: String, path: String, body: JSONObject? = null, key: String? = null,
-        parameters: Map<String, String> = emptyMap(),
+        parameters: Map<String, String> = emptyMap(), expectedUser: String? = null,
     ): JSONObject {
         val previous = session ?: throw LoginRequired("请先登录")
+        if (expectedUser != null && previous.userId != expectedUser) throw LoginRequired("会话账号已变化，请重新登录")
         val query = parameters.filterValues { it.isNotBlank() }.entries.joinToString("&") { (name, value) ->
             "${encode(name)}=${encode(value)}"
         }
@@ -130,7 +132,7 @@ internal class LedgerApi(private val vault: Vault, server: String = BuildConfig.
             if (code !in 200..299) {
                 val failure = data?.optJSONObject("error")
                 throw ApiFailure(code, failure?.optString("code").orEmpty(),
-                    failure?.optString("message")?.takeIf(String::isNotBlank) ?: "服务器返回 HTTP $code")
+                    failure?.optString("message")?.takeIf(String::isNotBlank) ?: "服务器返回 HTTP $code", failure?.optJSONObject("details"))
             }
             val responseOwner = connection.getHeaderField("X-Suiji-User")
             if (expected != null && responseOwner != null && responseOwner != expected) {

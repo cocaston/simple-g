@@ -9,10 +9,13 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 internal class Vault(context: Context) {
     private val directory = context.noBackupFilesDir
@@ -30,29 +33,37 @@ internal class Vault(context: Context) {
         }.generateKey()
     }
 
+    private val encryptionKey by lazy(::key)
     private val serverId = hash(BuildConfig.SERVER_URL).take(24)
-    private fun file(name: String) = AtomicFile(File(directory, "$serverId-$name"))
+    fun storageFile(name: String) = File(directory, "$serverId-$name")
+    private fun file(name: String) = AtomicFile(storageFile(name))
 
     fun read(name: String): JSONObject? {
         val data = try { file(name).readFully() } catch (_: FileNotFoundException) { return null }
+        return unseal(name, data)
+    }
+
+    fun unseal(name: String, data: ByteArray, key: SecretKey = encryptionKey): JSONObject {
         require(data.size > 29 && data[0].toInt() == 1) { "本地数据格式不正确" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, data.copyOfRange(1, 13)))
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, data.copyOfRange(1, 13)))
         cipher.updateAAD("$serverId-$name".toByteArray(Charsets.UTF_8))
         return JSONObject(cipher.doFinal(data, 13, data.size - 13).toString(Charsets.UTF_8))
     }
 
-    fun write(name: String, value: JSONObject) {
+    fun seal(name: String, value: JSONObject, key: SecretKey = encryptionKey): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key())
+        cipher.init(Cipher.ENCRYPT_MODE, key)
         require(cipher.iv.size == 12)
         cipher.updateAAD("$serverId-$name".toByteArray(Charsets.UTF_8))
-        val encrypted = cipher.doFinal(value.toString().toByteArray(Charsets.UTF_8))
+        return byteArrayOf(1) + cipher.iv + cipher.doFinal(value.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    fun write(name: String, value: JSONObject) {
+        val encrypted = seal(name, value)
         val target = file(name)
         val output = target.startWrite()
         try {
-            output.write(1)
-            output.write(cipher.iv)
             output.write(encrypted)
             target.finishWrite(output)
         } catch (error: Exception) {
@@ -62,6 +73,17 @@ internal class Vault(context: Context) {
     }
 
     fun delete(name: String) = file(name).delete()
+
+    fun dataKey(name: String): SecretKey {
+        val stored = read(name)?.getString("key")
+        val bytes = if (stored != null) Base64.getDecoder().decode(stored) else {
+            ByteArray(32).also { requested ->
+                SecureRandom().nextBytes(requested)
+                write(name, json("key" to Base64.getEncoder().encodeToString(requested)))
+            }
+        }
+        return SecretKeySpec(bytes, "AES")
+    }
 
     fun accountFile(type: String, user: String) = "$type-${hash(user)}.bin"
 
