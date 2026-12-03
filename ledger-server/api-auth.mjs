@@ -3,18 +3,25 @@ import {setTimeout as pause} from 'node:timers/promises';import {hashPassword,ve
 import {config} from './config.mjs';
 export function initializeAuth(db){db.exec(`CREATE TABLE IF NOT EXISTS api_sessions(id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),mode TEXT NOT NULL,access_hash TEXT NOT NULL UNIQUE,refresh_hash TEXT NOT NULL UNIQUE,csrf TEXT NOT NULL,access_expires INTEGER NOT NULL,refresh_expires INTEGER NOT NULL,last_seen INTEGER NOT NULL,created_at INTEGER NOT NULL,device TEXT NOT NULL,revoked INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS api_session_user ON api_sessions(user_id);
-CREATE TABLE IF NOT EXISTS used_refresh_tokens(token_hash TEXT PRIMARY KEY,session_id TEXT NOT NULL REFERENCES api_sessions(id) ON DELETE CASCADE,expires_at INTEGER NOT NULL);`);}
+CREATE TABLE IF NOT EXISTS used_refresh_tokens(token_hash TEXT PRIMARY KEY,session_id TEXT NOT NULL REFERENCES api_sessions(id) ON DELETE CASCADE,expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS user_profiles(user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,display_name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS user_numbers(number INTEGER PRIMARY KEY AUTOINCREMENT,user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE);
+CREATE TRIGGER IF NOT EXISTS assign_user_number AFTER INSERT ON users BEGIN
+ INSERT INTO user_numbers(user_id) VALUES(NEW.id);
+END;
+INSERT INTO user_numbers(user_id)
+ SELECT id FROM users WHERE NOT EXISTS(SELECT 1 FROM user_numbers WHERE user_id=users.id)
+ ORDER BY created_at,id;`);}
 function cookieName(kind,secure){return `${secure?'__Host-':''}suiji_${kind}`;}
 function readCookie(req,name){return (req.headers.cookie||'').split(';').map(v=>v.trim()).find(v=>v.startsWith(name+'='))?.slice(name.length+1);}
-export function requestToken(req,secure,refreshBody){
+function requestToken(req,secure,refreshBody){
  if(refreshBody)return refreshBody.mode==='token'?refreshBody.refreshToken:readCookie(req,cookieName('refresh',secure));
  const header=req.headers.authorization;
  return header?header.match(/^Bearer (\S+)$/)?.[1]:readCookie(req,cookieName('access',secure));
 }
-export function authService({db,origin,secure,now,accessMs=config.accessMs,refreshMs=config.refreshMs,clientAddress=req=>req.socket.remoteAddress||'',testAccounts,tokenPrefix=''}){
+export function authService({db,origin,secure,now,accessMs=config.accessMs,refreshMs=config.refreshMs,clientAddress=req=>req.socket.remoteAddress||''}){
  const accessName=cookieName('access',secure),refreshName=cookieName('refresh',secure);
- const tokenOk=v=>typeof v==='string'&&v.startsWith(tokenPrefix)&&/^[A-Za-z0-9_-]{43}$/.test(v.slice(tokenPrefix.length));
- const newToken=()=>tokenPrefix+randomToken();
+ const tokenOk=v=>typeof v==='string'&&/^[A-Za-z0-9_-]{43}$/.test(v);
  function setCookies(res,access,refresh,clear=false){const cookie=(name,value,age)=>`${name}=${value}; HttpOnly; ${secure?'Secure; ':''}SameSite=Strict; Path=/; Max-Age=${clear?0:Math.floor(age/1000)}`;res.setHeader('Set-Cookie',[cookie(accessName,access,accessMs),cookie(refreshName,refresh,refreshMs)]);}
  function requireOrigin(req){if(req.headers.origin!==origin)throw problem('ORIGIN_REJECTED','请求来源不匹配',403);}
  const rateWindow=15*60000;
@@ -40,9 +47,28 @@ export function authService({db,origin,secure,now,accessMs=config.accessMs,refre
  }
  const disabled=db.prepare('SELECT 1 FROM disabled_users WHERE user_id=?');
  const admin=db.prepare('SELECT 1 FROM admin_users WHERE user_id=?');
+ const readProfile=db.prepare(`SELECT display_name,CAST(number+10000000 AS TEXT) AS account_number
+  FROM user_numbers LEFT JOIN user_profiles USING(user_id) WHERE user_id=?`);
  function info(s){
-  const role=testAccounts?'test':admin.get(s.user_id)?'admin':'user';
-  return{userId:s.user_id,username:testAccounts?'test':s.username??db.prepare('SELECT username FROM users WHERE id=?').get(s.user_id).username,role,sessionId:s.id,mode:s.mode,expiresAt:s.access_expires,...testAccounts?{demo:true}:{},...s.mode==='cookie'?{csrfToken:s.csrf}:{}};
+  const role=admin.get(s.user_id)?'admin':'user';
+  const username=s.username??db.prepare('SELECT username FROM users WHERE id=?').get(s.user_id).username;
+  const profile=readProfile.get(s.user_id);
+  return{userId:s.user_id,accountNumber:profile?.account_number,username,displayName:profile?.display_name??username,role,sessionId:s.id,mode:s.mode,expiresAt:s.access_expires,...s.mode==='cookie'?{csrfToken:s.csrf}:{}};
+ }
+ function changeProfile(s,b){
+  const displayName=typeof b.displayName==='string'?b.displayName.trim():'';
+  if(!displayName||[...displayName].length>40||/[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u.test(displayName)){
+   throw problem('INVALID_DISPLAY_NAME','用户名须为 1–40 个字符，并保持单行');
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try{
+   assertSession(s);
+   db.prepare(`INSERT INTO user_profiles(user_id,display_name) VALUES(?,?)
+    ON CONFLICT(user_id) DO UPDATE SET display_name=excluded.display_name`).run(s.user_id,displayName);
+   const updated=info(s);
+   db.exec('COMMIT');
+   return updated;
+  }catch(error){db.exec('ROLLBACK');throw error;}
  }
  function issue(res,s,access,refresh){res.setHeader('X-Suiji-User',s.user_id);if(s.mode==='cookie'){setCookies(res,access,refresh);return info(s);}return{...info(s),tokenType:'Bearer',accessToken:access,refreshToken:refresh,refreshExpiresAt:s.refresh_expires};}
  async function login(req,res,b){
@@ -59,9 +85,8 @@ export function authService({db,origin,secure,now,accessMs=config.accessMs,refre
    checkLoginLimit(pair,10,n);
   };
   checkLimits();
-  let u;
-  if(!testAccounts)u=db.prepare('SELECT * FROM users WHERE username=?').get(username);
-  const valid=testAccounts?testAccounts.verify(b.password):await verifyPassword(b.password,u?.password_hash,checkLimits)&&u&&!disabled.get(u.id);
+  const u=db.prepare('SELECT * FROM users WHERE username=?').get(username);
+  const valid=await verifyPassword(b.password,u?.password_hash,checkLimits)&&u&&!disabled.get(u.id);
   if(!valid){
    const n=now();
    recordAttempt(ip,n);
@@ -70,14 +95,12 @@ export function authService({db,origin,secure,now,accessMs=config.accessMs,refre
    throw problem('INVALID_CREDENTIALS','用户名或密码错误',401);
   }
   if(res.destroyed)return;
-  if(testAccounts)rate('v3-test-login:'+digest(address),6);
-  const access=newToken(),refresh=newToken(),n=now();
+  const access=randomToken(),refresh=randomToken(),n=now();
   const device=typeof b.device==='string'?b.device.slice(0,100):mode==='cookie'?'网页':'客户端';
   let s;
   db.exec('BEGIN IMMEDIATE');
   try{
-   if(testAccounts)u=testAccounts.create();
-   else if(db.prepare('SELECT password_hash FROM users WHERE id=?').get(u.id)?.password_hash!==u.password_hash)throw problem('CREDENTIALS_CHANGED','密码已变更，请重新登录',401);
+   if(db.prepare('SELECT password_hash FROM users WHERE id=?').get(u.id)?.password_hash!==u.password_hash)throw problem('CREDENTIALS_CHANGED','密码已变更，请重新登录',401);
    else if(disabled.get(u.id))throw problem('INVALID_CREDENTIALS','用户名或密码错误',401);
    s={id:randomUUID(),user_id:u.id,mode,csrf:randomToken(),access_expires:n+Math.min(accessMs,refreshMs),refresh_expires:n+refreshMs,username:u.username};
    db.prepare('INSERT INTO api_sessions VALUES(?,?,?,?,?,?,?,?,?,?,?,0)').run(s.id,u.id,mode,digest(access),digest(refresh),s.csrf,s.access_expires,s.refresh_expires,n,n,device);
@@ -96,7 +119,7 @@ export function authService({db,origin,secure,now,accessMs=config.accessMs,refre
   if(!active||disabled.get(s.user_id))throw problem('INVALID_TOKEN','登录凭证已失效',401);
  }
  function requireAdmin(s){
-  if(testAccounts||!admin.get(s.user_id))throw problem('ADMIN_REQUIRED','需要管理员权限',403);
+  if(!admin.get(s.user_id))throw problem('ADMIN_REQUIRED','需要管理员权限',403);
  }
  function refresh(req,res,b){const mode=b.mode||'cookie';if(!['cookie','token'].includes(mode))throw problem('INVALID_AUTH_MODE','mode 无效');if(mode==='cookie'){requireOrigin(req);if(req.headers['x-suiji-refresh']!=='1')throw problem('CSRF_REJECTED','缺少刷新请求标记',403);}const token=requestToken(req,secure,b);if(!tokenOk(token))throw problem('INVALID_REFRESH','刷新凭证无效',401);const hash=digest(token),n=now();
   db.exec('BEGIN IMMEDIATE');
@@ -115,14 +138,14 @@ export function authService({db,origin,secure,now,accessMs=config.accessMs,refre
    }
    if(s.revoked||s.mode!==mode||s.refresh_expires<=n||disabled.get(s.user_id))throw problem('INVALID_REFRESH','刷新凭证已失效',401);
    requireAccount(req,s);
-   const access=newToken(),refresh=newToken(),expires=Math.min(n+accessMs,s.refresh_expires);
+   const access=randomToken(),refresh=randomToken(),expires=Math.min(n+accessMs,s.refresh_expires);
    db.prepare('INSERT INTO used_refresh_tokens VALUES(?,?,?)').run(hash,s.id,s.refresh_expires);
    db.prepare('UPDATE api_sessions SET access_hash=?,refresh_hash=?,access_expires=?,last_seen=? WHERE id=?').run(digest(access),digest(refresh),expires,n,s.id);
    db.exec('COMMIT');
    return issue(res,{...s,access_expires:expires},access,refresh);
   }catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e;}
  }
- function logout(req,res,s,all=false){db.exec('BEGIN IMMEDIATE');try{assertSession(s);if(testAccounts)testAccounts.discard(s.user_id);else if(all)db.prepare('UPDATE api_sessions SET revoked=1 WHERE user_id=?').run(s.user_id);else db.prepare('UPDATE api_sessions SET revoked=1 WHERE id=?').run(s.id);db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}if(s.mode==='cookie')setCookies(res,'','',true);return{ok:true};}
+ function logout(req,res,s,all=false){db.exec('BEGIN IMMEDIATE');try{assertSession(s);if(all)db.prepare('UPDATE api_sessions SET revoked=1 WHERE user_id=?').run(s.user_id);else db.prepare('UPDATE api_sessions SET revoked=1 WHERE id=?').run(s.id);db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}if(s.mode==='cookie')setCookies(res,'','',true);return{ok:true};}
  async function password(req,res,s,b){rate('v1-password:'+s.user_id,10);try{passwordPolicy(b.newPassword);}catch(e){throw problem('INVALID_PASSWORD',e.message);}const u=db.prepare('SELECT password_hash FROM users WHERE id=?').get(s.user_id);if(!await verifyPassword(b.currentPassword,u.password_hash))throw problem('INVALID_PASSWORD','当前密码错误');const hash=await hashPassword(b.newPassword);db.exec('BEGIN IMMEDIATE');try{assertSession(s);if(!db.prepare('UPDATE users SET password_hash=? WHERE id=? AND password_hash=?').run(hash,s.user_id,u.password_hash).changes)throw problem('CREDENTIALS_CHANGED','密码已修改，请重新登录',409);db.prepare('UPDATE api_sessions SET revoked=1 WHERE user_id=?').run(s.user_id);db.prepare('DELETE FROM sessions WHERE user_id=?').run(s.user_id);db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}if(s.mode==='cookie')setCookies(res,'','',true);return{ok:true};}
- return{login,refresh,authenticate,assertSession,requireAdmin,logout,password,info};
+ return{login,refresh,authenticate,assertSession,requireAdmin,logout,password,info,changeProfile};
 }

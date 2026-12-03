@@ -11,15 +11,12 @@ export function createClient(baseUrl){
  const prefix='suiji:'+encodeURIComponent(server)+':';
  const activeKey=prefix+'active';
  const credentialKey=userId=>prefix+'tokens:'+encodeURIComponent(userId);
- let temporaryTokens=null;
  const client=new SuijiClient({baseUrl:server,mode:'token',makeId,
-  getTokens:()=>{if(temporaryTokens)return temporaryTokens;const userId=wx.getStorageSync(activeKey);return userId?wx.getStorageSync(credentialKey(userId))||null:null;},
+  getTokens:()=>{const userId=wx.getStorageSync(activeKey);return userId?wx.getStorageSync(credentialKey(userId))||null:null;},
   setTokens:value=>{
-   if(temporaryTokens?.userId!==value?.userId&&temporaryTokens)outboxes.get(client)?.delete(temporaryTokens.userId);
-   temporaryTokens=value?.demo?value:null;
    const active=wx.getStorageSync(activeKey);
    if(active&&active!==value?.userId)wx.removeStorageSync(credentialKey(active));
-   if(value&&!temporaryTokens){
+   if(value){
     wx.setStorageSync(credentialKey(value.userId),value);
     wx.setStorageSync(activeKey,value.userId);
    }else wx.removeStorageSync(activeKey);
@@ -40,11 +37,9 @@ export function createOutbox(client,userId){
   const key='suiji:'+encodeURIComponent(client.baseUrl)+':outbox:'+encodeURIComponent(userId);
   const active=client.getTokens();
   if(active?.userId!==userId)throw Error('请先登录对应账号');
-  const temporary=active.demo===true;
-  let temporaryQueue=[];
   queue.set(userId,new PersistentOutbox({client,ownerId:userId,getUserId:()=>client.getTokens()?.userId,
-   load:()=>temporary?temporaryQueue:wx.getStorageSync(key)||[],
-   save:value=>{if(temporary)temporaryQueue=value;else wx.setStorageSync(key,value);},
+   load:()=>wx.getStorageSync(key)||[],
+   save:value=>wx.setStorageSync(key,value),
   }));
  }
  return queue.get(userId);

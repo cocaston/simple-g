@@ -25,7 +25,7 @@ GET /auth/sessions：列出当前账号的设备会话；DELETE /auth/sessions/{
 网页使用同一个登录接口的 mode=cookie。Token 仅写入 HttpOnly Cookie，不暴露给网页 JavaScript。网页写操作发送 X-CSRF-Token；刷新发送 X-Suiji-Refresh: 1 并校验 Origin。
 Bearer 客户端不需要伪造浏览器 Origin，也不需要 CSRF Header。请求若带有 Origin，必须在服务端允许列表中。
 依赖本地账户状态的请求可附上 X-Suiji-User，值为缓存所属的 userId。实际账号不同时返回 409 ACCOUNT_CHANGED；认证响应的同名头可用于确认返回数据的所属账号。
-同一正式账号最多 10 个有效设备会话。正式账号由管理员初始化。公开测试账号默认关闭，尝试登录时返回 403 TEST_DISABLED。服务端启用后，每次登录使用独立的临时账本，超过来源 IP 限额时返回 429 RATE_LIMITED。
+同一正式账号最多 10 个有效设备会话。正式账号由管理员初始化。
 
 二、账目字段
   id：客户端生成并持久化的稳定编号，1–100 位字母、数字、下划线、点、冒号或连字符。

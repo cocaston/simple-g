@@ -8,8 +8,7 @@ import java.time.LocalDate
 internal class LocalLedger(private val vault: Vault, val owner: Session) {
     private val scope = vault.accountFile("ledger", owner.userId)
     private val dataKey by lazy { vault.dataKey("$scope-key") }
-    private val db = if (owner.demo) SQLiteDatabase.create(null)
-        else SQLiteDatabase.openOrCreateDatabase(vault.storageFile("$scope.sqlite"), null)
+    private val db = SQLiteDatabase.openOrCreateDatabase(vault.storageFile("$scope.sqlite"), null)
 
     init {
         try {
@@ -29,10 +28,10 @@ internal class LocalLedger(private val vault: Vault, val owner: Session) {
     }
 
     private fun packed(key: String, value: JSONObject) =
-        if (owner.demo) value.toString().toByteArray(Charsets.UTF_8) else vault.seal("$scope/$key", value, dataKey)
+        vault.seal("$scope/$key", value, dataKey)
 
     private fun unpacked(key: String, bytes: ByteArray) =
-        if (owner.demo) JSONObject(bytes.toString(Charsets.UTF_8)) else vault.unseal("$scope/$key", bytes, dataKey)
+        vault.unseal("$scope/$key", bytes, dataKey)
 
     fun <T> transaction(action: () -> T): T {
         db.beginTransaction()

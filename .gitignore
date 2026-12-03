@@ -13,6 +13,11 @@ node_modules/
 *.keystore
 *.apk
 *.aab
+ruilongxingkai.ttf
+*瑞龙行楷.ttf
+Suiji-*-private-release/
+Suiji-*-private-release.tar.gz
+apk-password
 id_ed25519
 id_rsa
 *.sqlite

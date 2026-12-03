@@ -1,6 +1,5 @@
 手机 App 与小程序、网页共用 /api/v1。业务字段和状态码没有平台差异。
 
-演示站启用后，可使用用户名 test 和部署者提供的口令登录，登录和会话响应带有 demo=true。该账号每次登录获得独立临时账本，请仅在内存中存放其 Token、缓存与待同步记录。会话最长 30 分钟，密码、设备及备份接口受限。
 
 1. POST /auth/login，请求 mode=token，收到 accessToken 与 refreshToken。
 2. 访问业务接口时发送 Authorization: Bearer <accessToken>。

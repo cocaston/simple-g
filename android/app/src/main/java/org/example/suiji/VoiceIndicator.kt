@@ -11,7 +11,7 @@ import kotlin.math.sin
 
 internal class VoiceIndicator(private val host: FrameLayout) {
     private val context = host.context
-    private val title = context.label("正在准备录音…", 18f, Palette.paper, true).apply { gravity = Gravity.CENTER }
+    private val title = context.label("正在准备录音…", 18f, Palette.onPrimary, true).apply { gravity = Gravity.CENTER }
     private val hint = context.label("松开开始识别", 13f, Palette.onDark).apply { gravity = Gravity.CENTER }
     private val bars = mutableListOf<View>()
     private val waveform = context.row().apply {
@@ -35,7 +35,7 @@ internal class VoiceIndicator(private val host: FrameLayout) {
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         val panel = context.column().apply {
             gravity = Gravity.CENTER
-            background = context.rectangle(Palette.dark, 24)
+            background = context.rectangle(Palette.primary, 24)
             setPadding(context.dp(12), context.dp(20), context.dp(12), context.dp(20))
             addView(title)
             space(12)

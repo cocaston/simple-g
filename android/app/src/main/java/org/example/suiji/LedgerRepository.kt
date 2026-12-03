@@ -2,9 +2,11 @@ package org.example.suiji
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
@@ -29,7 +31,8 @@ internal class LedgerRepository private constructor(private val context: Context
 
     fun restore(): Session? = synchronized(accountGate) {
         val current = synchronized(lock) { book?.owner }
-        current ?: api.restore()?.also(::openAccount)
+        if (current == null) api.restore()?.also(::openAccount)
+        else api.session?.takeIf { it.userId == current.userId } ?: current
     }
 
     fun login(username: String, password: String): Session = synchronized(accountGate) {
@@ -40,7 +43,7 @@ internal class LedgerRepository private constructor(private val context: Context
         if (book?.owner?.userId == session.userId) return@synchronized
         val local = LocalLedger(vault, session)
         try {
-            if (!session.demo && !local.migrated) {
+            if (!local.migrated) {
                 val categories = vault.read(vault.accountFile("categories", session.userId))?.array("items")?.objects().orEmpty()
                 val entries = vault.read(vault.accountFile("queue", session.userId))?.array("items")?.objects()?.map(Pending::read).orEmpty()
                 local.transaction {
@@ -56,8 +59,7 @@ internal class LedgerRepository private constructor(private val context: Context
                 vault.delete(vault.accountFile("queue", session.userId))
                 vault.delete(vault.accountFile("categories", session.userId))
             }
-            categoryIcons = if (session.demo) JSONObject() else
-                vault.read(vault.accountFile("category-icons", session.userId)) ?: JSONObject()
+            categoryIcons = vault.read(vault.accountFile("category-icons", session.userId)) ?: JSONObject()
             book?.close()
             book = local
             needsLogin = false
@@ -68,6 +70,39 @@ internal class LedgerRepository private constructor(private val context: Context
     }
 
     fun logout(): Boolean = synchronized(accountGate) {
+        closeAccount()
+        api.logout()
+    }
+
+    fun profile(): Session = synchronized(accountGate) { api.profile() }
+
+    fun changeDisplayName(name: String): Session = synchronized(accountGate) { api.changeDisplayName(name) }
+
+    fun checkAppUpdate(user: String): AppUpdate? {
+        val response = api.call("GET", "/app-updates/android", expectedUser = user, parameters = mapOf(
+            "packageName" to BuildConfig.APPLICATION_ID, "versionCode" to BuildConfig.VERSION_CODE.toString(),
+            "sdk" to Build.VERSION.SDK_INT.toString(),
+        ))
+        if (!response.has("update")) throw IllegalArgumentException("更新服务响应格式不正确")
+        if (response.isNull("update")) return null
+        return AppUpdate.read(response.getJSONObject("update"), BuildConfig.UPDATE_PUBLIC_KEY)
+    }
+
+    fun prepareAppUpdate(update: AppUpdate, user: String): Int = update.stage(context) {
+        api.openUpdate(update.versionCode, user)
+    }
+
+    fun changePassword(current: String, replacement: String) = synchronized(accountGate) {
+        try {
+            api.changePassword(current, replacement)
+        } catch (error: LoginRequired) {
+            closeAccount()
+            throw error
+        }
+        closeAccount()
+    }
+
+    private fun closeAccount() {
         synchronized(lock) {
             book?.close()
             book = null
@@ -75,7 +110,6 @@ internal class LedgerRepository private constructor(private val context: Context
             needsLogin = false
         }
         runCatching { LedgerSyncJob.cancel(context) }
-        api.logout()
     }
 
     private fun active() = book ?: throw LoginRequired("请先登录")
@@ -228,7 +262,7 @@ internal class LedgerRepository private constructor(private val context: Context
         for ((key, icon) in choices) {
             if (icon.isEmpty()) next.remove(key) else next.put(key, icon)
         }
-        if (!owner.demo) vault.write(vault.accountFile("category-icons", owner.userId), next)
+        vault.write(vault.accountFile("category-icons", owner.userId), next)
         categoryIcons = next
     }
 
@@ -238,6 +272,14 @@ internal class LedgerRepository private constructor(private val context: Context
     fun entries(query: LedgerQuery, page: Int) = synchronized(lock) {
         val local = active()
         entryPage(query, page, projectLedger(local.records(query.month.atDay(1), query.month.atEndOfMonth()), local.outbox()).values)
+    }
+
+    fun categoryHistory(year: Int, kind: String, name: String, level: String): CategoryHistory = synchronized(lock) {
+        val local = active()
+        val projected = projectLedger(local.records(LocalDate.of(year, 1, 1), LocalDate.of(year, 12, 31)), local.outbox()).values
+        val categories = projected.filter { it.entity == "category" }.map { it.category() }
+        val records = projected.asSequence().filter { it.entity == "transaction" }.map { it.entry() }.toList()
+        categoryHistory(records, categories, year, kind, name, level, ZoneId.systemDefault())
     }
 
     fun page(query: LedgerQuery, period: String, level: String, pages: Int): PageData = synchronized(lock) {
@@ -260,8 +302,8 @@ internal class LedgerRepository private constructor(private val context: Context
     }
 
     fun scheduleSync() {
-        val owner = synchronized(lock) { book?.owner } ?: return
-        if (!owner.demo) runCatching { LedgerSyncJob.schedule(context) }
+        if (synchronized(lock) { book == null }) return
+        runCatching { LedgerSyncJob.schedule(context) }
         requestSync()
     }
 
@@ -278,7 +320,7 @@ internal class LedgerRepository private constructor(private val context: Context
         worker.execute {
             val retry = try {
                 val owner = restore()
-                owner != null && !owner.demo && sync()
+                owner != null && sync()
             } catch (_: Exception) { true }
             complete(retry)
         }

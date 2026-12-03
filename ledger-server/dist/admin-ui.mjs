@@ -6,7 +6,7 @@ export function showUserManagement({api, modal, escape}) {
       <button type="submit" class="btn primary">创建普通账号</button>
     </form>
     <p id="admin-status" role="status"></p>
-    <div class="table-scroll"><table><thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>操作</th></tr></thead><tbody id="admin-users"></tbody></table></div>
+    <div class="table-scroll"><table><thead><tr><th>用户名</th><th>用户 ID</th><th>角色</th><th>状态</th><th>操作</th></tr></thead><tbody id="admin-users"></tbody></table></div>
     <button id="admin-next-page" class="text-btn" hidden>加载更多</button>`,
     '<button class="btn secondary" data-close>关闭</button>', true);
 
@@ -19,7 +19,7 @@ export function showUserManagement({api, modal, escape}) {
 
   function render() {
     list.innerHTML = [...users.values()].map(user => `
-      <tr><td>${escape(user.username)}</td><td>${user.role==='admin'?'管理员':'普通用户'}</td>
+      <tr><td>${escape(user.username)}</td><td>${escape(user.accountNumber)}</td><td>${user.role==='admin'?'管理员':'普通用户'}</td>
       <td>${user.disabled?'已停用':'启用'}</td>
       <td>${user.role==='user'?'<button type="button" class="text-btn" data-account="'+escape(user.id)+'">'+(user.disabled?'恢复账号':'停用账号')+'</button>':'—'}</td></tr>`).join('');
     next.hidden = !cursor;

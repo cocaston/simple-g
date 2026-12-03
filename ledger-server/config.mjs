@@ -44,8 +44,7 @@ export const config = {
   get secureCookie() { return boolean('COOKIE_SECURE'); },
   get corsOrigins() { return list('CORS_ORIGINS'); },
   get trustedProxies() { return list('TRUSTED_PROXIES'); },
-  get enableTestAccounts() { return boolean('ENABLE_TEST_ACCOUNTS'); },
-  get testAccountPassword() { return setting('TEST_ACCOUNT_PASSWORD'); },
+  get updatePublicKey() { return setting('ANDROID_UPDATE_PUBLIC_KEY').trim(); },
   get retentionDays() { return integer('LEDGER_HISTORY_DAYS', 1, 3650); },
   get databasePath() {
     const value = setting('DB_PATH');

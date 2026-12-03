@@ -12,23 +12,23 @@ import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineRecognizer
 import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineZipformer2CtcModelConfig
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 internal object OfflineSpeech {
-    private const val ASSETS = "speech-zipformer"
     internal const val SAMPLE_RATE = 16000
     private const val MAX_SECONDS = 60
     private val cjkSpaces = Regex("(?<=[\\p{IsHan}0-9])\\s+(?=[\\p{IsHan}0-9])")
 
-    fun openModel(context: Context) = OnlineRecognizer(
-        assetManager = context.assets,
+    fun openModel(model: File, tokens: File) = OnlineRecognizer(
+        assetManager = null,
         config = OnlineRecognizerConfig(
             featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
             modelConfig = OnlineModelConfig(
-                zipformer2Ctc = OnlineZipformer2CtcModelConfig(model = "$ASSETS/model.int8.onnx"),
-                tokens = "$ASSETS/tokens.txt",
+                zipformer2Ctc = OnlineZipformer2CtcModelConfig(model = model.absolutePath),
+                tokens = tokens.absolutePath,
                 numThreads = 2,
             ),
             enableEndpoint = false,

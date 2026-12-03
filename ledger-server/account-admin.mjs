@@ -5,18 +5,19 @@ import {integer, problem} from './ledger.mjs';
 
 function account(row) {
   return {
-    id: row.id, username: row.username, createdAt: row.created_at,
+    id: row.id, username: row.username, accountNumber: row.account_number, createdAt: row.created_at,
     role: row.is_admin ? 'admin' : 'user', disabled: Boolean(row.disabled),
   };
 }
 
 export function accountAdmin(db, auth) {
-  const select = `SELECT u.id,u.username,u.created_at,
+  const select = `SELECT u.id,u.username,u.created_at,CAST(n.number+10000000 AS TEXT) AS account_number,
     a.user_id IS NOT NULL AS is_admin, d.user_id IS NOT NULL AS disabled
-    FROM users u LEFT JOIN admin_users a ON a.user_id=u.id
+    FROM users u JOIN user_numbers n ON n.user_id=u.id LEFT JOIN admin_users a ON a.user_id=u.id
     LEFT JOIN disabled_users d ON d.user_id=u.id`;
   const list = db.prepare(select + ' WHERE u.username>? ORDER BY u.username LIMIT ?');
   const lookup = db.prepare(select + ' WHERE u.id=?');
+  const byNumber = db.prepare(select + ' WHERE n.number=CAST(? AS INTEGER)-10000000');
   const revoke = db.prepare('UPDATE api_sessions SET revoked=1 WHERE user_id=? AND revoked=0');
   const deleteLegacySessions = db.prepare('DELETE FROM sessions WHERE user_id=?');
   const disable = db.prepare('INSERT OR IGNORE INTO disabled_users VALUES(?)');
@@ -29,6 +30,12 @@ export function accountAdmin(db, auth) {
       auth.requireAdmin(session);
     };
     if (route === '/admin/users' && req.method === 'GET') {
+      const number = query.get('accountNumber');
+      if (number !== null) {
+        if (!/^[1-9]\d{7,17}$/.test(number)) throw problem('INVALID_ACCOUNT_NUMBER', '用户 ID 格式无效');
+        const user = byNumber.get(number);
+        return {status: 200, data: {items: user ? [account(user)] : [], nextAfter: null}};
+      }
       const after = query.get('after') ?? '';
       if (after && !/^[a-z0-9_.-]{3,40}$/.test(after)) throw problem('INVALID_CURSOR', '账号列表游标无效');
       const limit = integer(query.get('limit') ?? '50', 1, 100, 'limit');
@@ -47,7 +54,7 @@ export function accountAdmin(db, auth) {
       authorize();
       const passwordHash = await hashPassword(input.password);
       const user = createUser(db, {id: randomUUID(), username, passwordHash, authorize});
-      return {status: 201, data: {user}};
+      return {status: 201, data: {user:account(lookup.get(user.id))}};
     }
     const target = route.match(/^\/admin\/users\/([^/]+)$/);
     if (target && req.method === 'PATCH') {

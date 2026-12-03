@@ -40,7 +40,7 @@ internal fun Context.monthCalendar(
                     onSelect(if (day == selected) null else day)
                 }
             } else View(context)
-            days.addView(cell, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+            days.addView(cell, LinearLayout.LayoutParams(0, textDp(48), 1f).apply {
                 setMargins(dp(1), dp(1), dp(1), dp(1))
             })
         }
@@ -56,7 +56,7 @@ private fun Context.calendarDay(day: LocalDate, today: Boolean, selected: Boolea
     gravity = Gravity.CENTER_HORIZONTAL
     setPadding(dp(1), dp(4), dp(1), dp(2))
     val fill = when {
-        selected -> Palette.dark
+        selected -> Palette.primary
         today -> Palette.hero
         total != null -> Palette.paper
         else -> Palette.background
@@ -64,7 +64,7 @@ private fun Context.calendarDay(day: LocalDate, today: Boolean, selected: Boolea
     background = actionSurface(fill, 9,
         if (today && !selected) Palette.accent else null, lightInk = selected)
     addView(label(if (today) "今天" else day.dayOfMonth.toString(), 13f,
-        if (selected) Palette.paper else if (today) Palette.amber else Palette.ink, true).apply {
+        if (selected) Palette.onPrimary else if (today) Palette.amber else Palette.ink, true).apply {
         useFixedWidthNumbers()
         gravity = Gravity.CENTER
         includeFontPadding = false
@@ -78,10 +78,10 @@ private fun Context.calendarDay(day: LocalDate, today: Boolean, selected: Boolea
             useFixedWidthNumbers()
             gravity = Gravity.CENTER
             isSingleLine = true
-            setAutoSizeTextTypeUniformWithConfiguration(8, 10, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+            autoSizeAppText(8, 10)
             includeFontPadding = false
             ellipsize = TextUtils.TruncateAt.END
-        }, LinearLayout.LayoutParams(-1, dp(13)))
+        }, LinearLayout.LayoutParams(-1, textDp(13)))
     }
     if (expense.signum() != 0) {
         addAmount((if (expense.signum() < 0) "+" else "−") + calendarMoney(expense.abs()), Palette.amber)

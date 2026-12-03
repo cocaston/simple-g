@@ -10,7 +10,6 @@ import android.graphics.drawable.ColorDrawable
 import android.text.InputFilter
 import android.text.InputType
 import android.text.TextUtils
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -35,7 +34,7 @@ internal class EntrySheet(
     private val body = context.column()
     private val typeTabs = context.row()
     private val categoryGrid = context.column()
-    private val amountDisplay = context.label("", 33f, Palette.dark, true)
+    private val amountDisplay = context.label("", 33f, Palette.ink, true)
     private val errorText = context.label("", 12f, Palette.amber)
     private val dateLabel = detailLabel()
     private val noteLabel = detailLabel()
@@ -73,15 +72,15 @@ internal class EntrySheet(
         body.space(8)
         amountDisplay.apply {
             setSingleLine()
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
+            typeface = AppTypography.typeface(Typeface.BOLD)
             useFixedWidthNumbers()
-            setAutoSizeTextTypeUniformWithConfiguration(18, 33, 1, TypedValue.COMPLEX_UNIT_SP)
+            autoSizeAppText(18, 33)
             setPadding(context.dp(12), 0, context.dp(12), 0)
             gravity = Gravity.CENTER_VERTICAL
             background = context.rectangle(Palette.softAmber, 14, Palette.heroHighlight)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        body.addView(amountDisplay, LinearLayout.LayoutParams(-1, context.dp(54)))
+        body.addView(amountDisplay, LinearLayout.LayoutParams(-1, context.textDp(54)))
         errorText.visibility = View.GONE
         errorText.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
         errorText.setPadding(context.dp(4), context.dp(4), 0, 0)
@@ -121,7 +120,7 @@ internal class EntrySheet(
                     updateType()
                 }
             }.apply {
-                background = context.actionSurface(if (selected) Palette.dark else Palette.soft, 12, lightInk = selected)
+                background = context.actionSurface(if (selected) Palette.primary else Palette.soft, 12, lightInk = selected)
                 setPadding(context.dp(2), 0, context.dp(2), 0)
                 isSelected = selected
             }
@@ -219,11 +218,11 @@ internal class EntrySheet(
             gravity = Gravity.CENTER
             background = context.actionSurface(if (selected) fill else Palette.paper, 13,
                 if (selected) tint else null)
-            addView(context.iconBadge(icon, if (selected) Palette.paper else tint,
+            addView(context.iconBadge(icon, if (selected) fill else tint,
                 if (selected) tint else fill, 20, 18),
                 LinearLayout.LayoutParams(context.dp(36), context.dp(36)))
             space(3)
-            addView(context.label(title, 12f, Palette.ink, selected).apply {
+            addView(context.label(title, 12f, if (selected) tint else Palette.ink, selected).apply {
                 setSingleLine()
                 ellipsize = TextUtils.TruncateAt.END
                 gravity = Gravity.CENTER
@@ -277,6 +276,7 @@ internal class EntrySheet(
         val input = EditText(context).apply {
             hint = "写点备注"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            applyAppTypography(16f)
             filters = arrayOf(InputFilter.LengthFilter(500))
             setText(note)
             setSelection(text.length)
@@ -313,7 +313,7 @@ internal class EntrySheet(
                 else context.button(value, value == "保存") {
                     if (!saving) press(value)
                 }.apply {
-                    textSize = if (index == 3) 14f else 23f
+                    textSize = AppTypography.scaled(if (index == 3) 14f else 23f)
                     setPadding(0, 0, 0, 0)
                     if (index != 3) {
                         useFixedWidthNumbers()

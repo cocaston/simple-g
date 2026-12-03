@@ -11,6 +11,7 @@ internal class HoldVoice(
     private val activity: Activity,
     private val host: FrameLayout,
     private val worker: Executor,
+    private val openRecognizer: () -> OnlineRecognizer,
     private val onReleased: () -> Unit,
     private val onComplete: (Result<String>) -> Unit,
 ) {
@@ -26,7 +27,7 @@ internal class HoldVoice(
     val active get() = capture != null
     val isHolding get() = capture?.listening?.get() == true
 
-    private fun model() = model ?: OfflineSpeech.openModel(activity.applicationContext).also { model = it }
+    private fun model() = model ?: openRecognizer().also { model = it }
 
     fun begin(anchor: View): Boolean {
         if (active) return false

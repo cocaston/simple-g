@@ -10,4 +10,20 @@
         <item name="android:windowBackground">#FAF8F4</item>
         <item name="android:windowActionModeOverlay">true</item>
     </style>
+    <style name="Theme.SuijiDark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#F0B284</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:statusBarColor">#191715</item>
+        <item name="android:navigationBarColor">#191715</item>
+        <item name="android:windowBackground">#191715</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+    <style name="Theme.SuijiSerif" parent="Theme.Suiji">
+        <item name="android:fontFamily">serif</item>
+    </style>
+    <style name="Theme.SuijiDarkSerif" parent="Theme.SuijiDark">
+        <item name="android:fontFamily">serif</item>
+    </style>
 </resources>

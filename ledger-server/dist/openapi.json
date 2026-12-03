@@ -55,7 +55,7 @@
     "/auth/login": {
       "post": {
         "summary": "账号密码登录",
-        "description": "网页使用 cookie，小程序和手机使用 mode=token。Cookie Token 不返回到响应体。公开测试账号默认关闭，尝试登录时返回 403 TEST_DISABLED。启用后，使用用户名 test 和部署者提供的口令登录，每次开启独立的临时账本，会话最长 30 分钟。密码、设备和备份接口返回 403 TEST_RESTRICTED。",
+        "description": "网页使用 cookie，小程序和手机使用 mode=token。Cookie Token 不返回到响应体。",
         "security": [],
         "parameters": [],
         "requestBody": {
@@ -126,7 +126,7 @@
             "$ref": "#/components/responses/Error"
           },
           "429": {
-            "description": "密码失败次数或同地址测试会话的开启次数超过限额。",
+            "description": "密码失败次数超过限额。",
             "headers": {
               "Retry-After": {
                 "description": "再次尝试前建议等待的秒数",
@@ -145,7 +145,7 @@
             }
           },
           "503": {
-            "description": "密码校验队列已满、排队超时或测试会话已满。",
+            "description": "密码校验队列已满或排队超时。",
             "headers": {
               "Retry-After": {
                 "description": "再次尝试前建议等待的秒数",
@@ -593,6 +593,94 @@
         }
       }
     },
+    "/auth/profile": {
+      "post": {
+        "summary": "修改当前账号的资料用户名",
+        "description": "资料用户名可重复。账号继续由 userId 唯一标识，登录名不变。",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          },
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "displayName"
+                ],
+                "properties": {
+                  "displayName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 40
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Auth"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/admin/users": {
       "get": {
         "summary": "管理员查看账号列表",
@@ -621,6 +709,15 @@
               "minimum": 1,
               "maximum": 100
             }
+          },
+          {
+            "name": "accountNumber",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{7,17}$"
+            },
+            "description": "按资料用户 ID 精确查询，返回至多一个账号。"
           },
           {
             "name": "X-Suiji-User",
@@ -854,6 +951,641 @@
             "$ref": "#/components/responses/Error"
           },
           "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/app-updates/android": {
+      "get": {
+        "summary": "检查当前账号的 Android 更新",
+        "description": "从当前登录账号有权取得的版本中选择最新兼容版本。",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "packageName",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "versionCode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2100000000
+            }
+          },
+          {
+            "name": "sdk",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 26,
+              "maximum": 1000
+            }
+          },
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "update"
+                  ],
+                  "properties": {
+                    "update": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/AndroidReleaseEnvelope"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/app-updates/android/{versionCode}/apk": {
+      "get": {
+        "summary": "下载当前账号有权限获取的 Android 安装包",
+        "description": "每次下载重新核对发布范围，暂停或未分配时返回 404。",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "versionCode",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2100000000
+            }
+          },
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "APK",
+            "content": {
+              "application/vnd.android.package-archive": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/android-releases": {
+      "get": {
+        "summary": "管理员查看 Android 发布记录",
+        "description": "",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "before",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2100000000
+            }
+          },
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/AndroidRelease"
+                      }
+                    },
+                    "nextBefore": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "summary": "管理员登记已部署的签名安装包",
+        "description": "验清单签名及 APK 摘要后登记为暂停分发。",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "versionCode"
+                ],
+                "properties": {
+                  "versionCode": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2100000000
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "release"
+                  ],
+                  "properties": {
+                    "release": {
+                      "$ref": "#/components/schemas/AndroidRelease"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/android-releases/upload": {
+      "post": {
+        "summary": "管理员上传并登记签名安装包",
+        "description": "先验证更新清单签名，再以流式方式校验 APK 大小和 SHA-256。新版本登记后默认暂停分发。网页 Cookie 请求须带 X-CSRF-Token。",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "release"
+                  ],
+                  "properties": {
+                    "release": {
+                      "$ref": "#/components/schemas/AndroidRelease"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary",
+                "description": "单行 UTF-8 签名清单 JSON（最大 32 KiB），随后是一个 LF 字节和 APK 原始字节（最大 512 MiB）。"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/admin/android-releases/recipient": {
+      "post": {
+        "summary": "管理员按用户 ID 查找更新接收人",
+        "description": "用户 ID 放在请求正文。只返回用于选人的用户 ID 和已设置的资料名。",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "accountNumber"
+                ],
+                "properties": {
+                  "accountNumber": {
+                    "type": "string",
+                    "pattern": "^[1-9][0-9]{7,17}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "recipient": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "accountNumber": {
+                              "type": "string"
+                            },
+                            "displayName": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/admin/android-releases/{versionCode}": {
+      "patch": {
+        "summary": "管理员配置 Android 版本的发布范围和状态",
+        "description": "",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "versionCode",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2100000000
+            }
+          },
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "enabled",
+                  "audience",
+                  "accountNumbers"
+                ],
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  },
+                  "audience": {
+                    "type": "string",
+                    "enum": [
+                      "selected",
+                      "all"
+                    ]
+                  },
+                  "accountNumbers": {
+                    "type": "array",
+                    "maxItems": 500,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{7,17}$"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "release"
+                  ],
+                  "properties": {
+                    "release": {
+                      "$ref": "#/components/schemas/AndroidRelease"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
             "$ref": "#/components/responses/Error"
           }
         }
@@ -3188,16 +3920,26 @@
         "type": "object",
         "properties": {
           "userId": {
-            "type": "string"
+            "type": "string",
+            "description": "账本和会话使用的内部用户 ID"
+          },
+          "accountNumber": {
+            "type": "string",
+            "pattern": "^[1-9][0-9]{7,}$",
+            "description": "正式账号的唯一资料编号"
           },
           "username": {
-            "type": "string"
+            "type": "string",
+            "description": "登录名"
+          },
+          "displayName": {
+            "type": "string",
+            "description": "可重复的资料用户名"
           },
           "role": {
             "enum": [
               "admin",
-              "user",
-              "test"
+              "user"
             ]
           },
           "sessionId": {
@@ -3208,10 +3950,6 @@
               "cookie",
               "token"
             ]
-          },
-          "demo": {
-            "type": "boolean",
-            "description": "true 表示当前会话使用独立的临时测试账本"
           },
           "csrfToken": {
             "type": "string"
@@ -3236,6 +3974,7 @@
         "required": [
           "id",
           "username",
+          "accountNumber",
           "role",
           "disabled",
           "createdAt"
@@ -3245,6 +3984,9 @@
             "type": "string"
           },
           "username": {
+            "type": "string"
+          },
+          "accountNumber": {
             "type": "string"
           },
           "role": {
@@ -3260,6 +4002,95 @@
             "type": "integer"
           }
         }
+      },
+      "AndroidReleaseEnvelope": {
+        "type": "object",
+        "required": [
+          "manifest",
+          "signature"
+        ],
+        "properties": {
+          "manifest": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "签名覆盖的原始 UTF-8 JSON"
+          },
+          "signature": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "description": "RSA SHA-256 签名"
+          }
+        }
+      },
+      "AndroidRelease": {
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "enabled",
+              "audience",
+              "accountNumbers"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "audience": {
+                "type": "string",
+                "enum": [
+                  "selected",
+                  "all"
+                ]
+              },
+              "accountNumbers": {
+                "type": "array",
+                "maxItems": 500,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[1-9][0-9]{7,17}$"
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "packageName",
+              "versionCode",
+              "versionName",
+              "minSdk",
+              "size",
+              "sha256",
+              "notes"
+            ],
+            "properties": {
+              "packageName": {
+                "type": "string"
+              },
+              "versionCode": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2100000000
+              },
+              "versionName": {
+                "type": "string"
+              },
+              "minSdk": {
+                "type": "integer"
+              },
+              "size": {
+                "type": "integer"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "notes": {
+                "type": "string"
+              }
+            }
+          }
+        ]
       },
       "Error": {
         "type": "object",

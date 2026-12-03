@@ -118,14 +118,29 @@ internal data class Pending(
 
 internal data class Session(
     val userId: String, val username: String, val access: String, val refresh: String,
-    val demo: Boolean, val role: String,
+    val role: String, val displayName: String? = null, val accountNumber: String? = null,
 ) {
+    val profileName: String get() = displayName ?: username
+
     fun body() = json("userId" to userId, "username" to username, "accessToken" to access,
-        "refreshToken" to refresh, "demo" to demo, "role" to role)
+        "refreshToken" to refresh, "role" to role).apply {
+        displayName?.let { put("displayName", it) }
+        accountNumber?.let { put("accountNumber", it) }
+    }
 
     companion object {
-        fun read(data: JSONObject) = Session(data.getString("userId"), data.getString("username"),
-            data.getString("accessToken"), data.getString("refreshToken"), data.optBoolean("demo"), data.optString("role", "user"))
+        fun read(data: JSONObject): Session {
+            if (data.optBoolean("demo")) throw LoginRequired("请使用正式账号登录")
+            return Session(data.getString("userId"), data.getString("username"),
+                data.getString("accessToken"), data.getString("refreshToken"),
+                data.optString("role", "user"), readDisplayName(data), readAccountNumber(data))
+        }
+
+        fun readDisplayName(data: JSONObject) = (data.opt("displayName") as? String)?.takeIf(String::isNotBlank)
+
+        fun readAccountNumber(data: JSONObject) = (data.opt("accountNumber") as? String)?.takeIf {
+            it.length >= 8 && it.first() in '1'..'9' && it.all { digit -> digit in '0'..'9' }
+        }
     }
 }
 

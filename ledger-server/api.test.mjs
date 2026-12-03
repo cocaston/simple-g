@@ -1,28 +1,200 @@
-import test from 'node:test';import assert from 'node:assert/strict';import http from 'node:http';import fs from 'node:fs';import path from 'node:path';import {randomUUID} from 'node:crypto';import {DatabaseSync} from 'node:sqlite';
+import test from 'node:test';import assert from 'node:assert/strict';import http from 'node:http';import fs from 'node:fs';import path from 'node:path';import {createHash,generateKeyPairSync,randomUUID,sign} from 'node:crypto';import {DatabaseSync} from 'node:sqlite';
 import {createApp} from './server.mjs';import {openDatabase,createUser} from './db.mjs';import {hashPassword,randomToken} from './auth.mjs';import {SuijiClient,PersistentOutbox} from './dist/api-client.mjs';import {defaults} from './dist/core.mjs';
 import {spawnSync} from 'node:child_process';
 import {authService} from './api-auth.mjs';
-const password=randomToken(),passwordHash=await hashPassword(password),demoPassword=randomToken();
-async function fixture(t, options={}){const root=path.resolve(process.env.TEST_WORK_DIR||'work');fs.mkdirSync(root,{recursive:true});const dir=fs.mkdtempSync(path.join(root,'v1-test-')),db=openDatabase(path.join(dir,'app.sqlite'));createUser(db,{id:'alice',username:'alice',passwordHash});createUser(db,{id:'bob',username:'bob',passwordHash});let clock=Date.now();const app=createApp({db,origin:'http://localhost',secure:false,now:()=>clock,accessMs:1000,refreshMs:10000,corsOrigins:['https://web.example.com'],testAccountPassword:demoPassword,...options});await new Promise(r=>app.listen(0,'127.0.0.1',r));const port=app.address().port;t.after(async()=>{await new Promise(r=>app.close(r));db.close();if(dir.startsWith(root+path.sep))fs.rmSync(dir,{recursive:true,force:true});});
- const request=(method,p,body,headers={})=>new Promise((resolve,reject)=>{const r=http.request({host:'127.0.0.1',port,path:p,method,headers:{Host:'localhost',...body!==undefined?{'Content-Type':'application/json','Content-Length':Buffer.byteLength(JSON.stringify(body))}:{},...headers}},res=>{let text='';res.on('data',c=>text+=c);res.on('end',()=>{let data;try{data=JSON.parse(text);}catch{data=text;}resolve({status:res.statusCode,data,headers:res.headers});});});r.on('error',reject);r.end(body===undefined?undefined:JSON.stringify(body));});
+const password=randomToken(),passwordHash=await hashPassword(password);
+async function fixture(t, options={}){const root=path.resolve(process.env.TEST_WORK_DIR||'work');fs.mkdirSync(root,{recursive:true});const dir=fs.mkdtempSync(path.join(root,'v1-test-')),db=openDatabase(path.join(dir,'app.sqlite'));createUser(db,{id:'alice',username:'alice',passwordHash});createUser(db,{id:'bob',username:'bob',passwordHash});let clock=Date.now();const app=createApp({db,origin:'http://localhost',secure:false,now:()=>clock,accessMs:1000,refreshMs:10000,corsOrigins:['https://web.example.com'],...options});await new Promise(r=>app.listen(0,'127.0.0.1',r));const port=app.address().port;t.after(async()=>{await new Promise(r=>app.close(r));db.close();if(dir.startsWith(root+path.sep))fs.rmSync(dir,{recursive:true,force:true});});
+ const request=(method,p,body,headers={})=>new Promise((resolve,reject)=>{const binary=Buffer.isBuffer(body),encoded=body===undefined?undefined:binary?body:JSON.stringify(body);const r=http.request({host:'127.0.0.1',port,path:p,method,headers:{Host:'localhost',...encoded!==undefined?{'Content-Type':binary?'application/octet-stream':'application/json','Content-Length':Buffer.byteLength(encoded)}:{},...headers}},res=>{let text='';res.on('data',c=>text+=c);res.on('end',()=>{let data;try{data=JSON.parse(text);}catch{data=text;}resolve({status:res.statusCode,data,headers:res.headers});});});r.on('error',reject);r.end(encoded);});
  async function login(username='alice',mode='token'){const r=await request('POST','/api/v1/auth/login',{username,password,mode,device:'test'},mode==='cookie'?{Origin:'http://localhost'}:{});assert.equal(r.status,200,JSON.stringify(r.data));return r;}
  const auth=r=>({Authorization:'Bearer '+r.data.accessToken});const write=(r,key=randomUUID())=>({...auth(r),'Idempotency-Key':key});return{db,request,login,auth,write,advance:n=>clock+=n,dir,port};}
 const transaction=(extra={})=>({id:randomUUID(),date:'2026-11-30',kind:'expense',cents:1250,category:'food',note:'午饭',...extra});
+test('Android releases are signed and restricted to the configured accounts',async t=>{
+ const root=path.resolve(process.env.TEST_WORK_DIR||'work');
+ fs.mkdirSync(root,{recursive:true});
+ const directory=fs.mkdtempSync(path.join(root,'android-releases-'));
+ t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+ const {privateKey,publicKey}=generateKeyPairSync('rsa',{modulusLength:2048});
+ const f=await fixture(t,{accessMs:60_000,refreshMs:120_000,
+  updates:{directory,publicKey:publicKey.export({type:'spki',format:'der'}).toString('base64')}});
+ createUser(f.db,{id:'publisher',username:'publisher',passwordHash,administrator:true});
+ const publisher=await f.login('publisher','cookie'), alice=await f.login(), bob=await f.login('bob');
+ const admin={Cookie:publisher.headers['set-cookie'].map(cookie=>cookie.split(';')[0]).join('; '),
+  Origin:'http://localhost','X-CSRF-Token':publisher.data.csrfToken};
+ const packageName='org.example.suiji', releases='/api/v1/admin/android-releases';
+ const rootRoute='/api/v1/app-updates/android';
+ const check=(since=11,sdk=35,id=packageName)=>`${rootRoute}?packageName=${id}&versionCode=${since}&sdk=${sdk}`;
+ const apk=code=>`${rootRoute}/${code}/apk`;
+ const publish=(code,accountNumbers,audience='selected',enabled=true)=>f.request('PATCH',`${releases}/${code}`,{audience,enabled,accountNumbers},admin);
+ const payload=code=>`test package ${code}`;
+ const stage=(versionCode,minSdk,valid=true)=>{
+  const bytes=Buffer.from(payload(versionCode));
+  const data=Buffer.from(JSON.stringify({packageName,versionCode,versionName:`1.8.${versionCode-11}`,minSdk,
+   size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex'),notes:'测试'}));
+  fs.writeFileSync(path.join(directory,`${versionCode}.apk`),bytes);
+  fs.writeFileSync(path.join(directory,`${versionCode}.json`),JSON.stringify({manifest:data.toString('base64'),
+   signature:(valid ? sign('sha256',data,privateKey) : Buffer.alloc(256)).toString('base64')}));
+ };
+ for (const [code,sdk] of [[12,26],[13,36]]) {
+  stage(code,sdk);
+  assert.equal((await f.request('POST',releases,{versionCode:code},admin)).status,201);
+ }
+ stage(14,26,false);
+ assert.equal((await f.request('POST',releases,{versionCode:14},admin)).data.error.code,'INVALID_UPDATE_SIGNATURE');
+ stage(14,26);
+ fs.writeFileSync(path.join(directory,'14.apk'),Buffer.from(payload(14).replace('test','fake')));
+ assert.equal((await f.request('POST',releases,{versionCode:14},admin)).data.error.code,'INVALID_UPDATE_APK');
+ assert.equal((await f.request('POST',releases,{versionCode:15},f.auth(alice))).status,403);
+ assert.equal((await f.request('PATCH',`${releases}/12`,{audience:'all',enabled:true,accountNumbers:[]},
+  {...admin,'X-CSRF-Token':''})).status,403);
+ assert.deepEqual((await f.request('GET',check(),undefined,f.auth(alice))).data,{update:null});
+ const aliceNumber=alice.data.accountNumber;
+ const recipientRoute=releases+'/recipient', uploadRoute=releases+'/upload';
+ assert.equal((await f.request('POST',recipientRoute,{accountNumber:aliceNumber},f.auth(bob))).status,403);
+ assert.deepEqual((await f.request('POST',recipientRoute,{accountNumber:aliceNumber},admin)).data,
+  {recipient:{accountNumber:aliceNumber,displayName:null}});
+ assert.deepEqual((await f.request('POST',recipientRoute,{accountNumber:'90000000'},admin)).data,{recipient:null});
+ stage(15,26,false);
+ const uploadBody=()=>Buffer.concat([fs.readFileSync(path.join(directory,'15.json')),Buffer.from('\n'+payload(15))]);
+ assert.equal((await f.request('POST',uploadRoute,uploadBody())).status,401);
+ assert.equal((await f.request('POST',uploadRoute,uploadBody(),f.auth(alice))).status,403);
+ assert.equal((await f.request('POST',uploadRoute,uploadBody(),{...admin,'X-CSRF-Token':''})).status,403);
+ assert.equal((await f.request('POST',uploadRoute,Buffer.alloc(33*1024),admin)).status,413);
+ assert.equal((await f.request('POST',uploadRoute,uploadBody(),admin)).data.error.code,'INVALID_UPDATE_SIGNATURE');
+ stage(15,26);
+ const file=uploadBody(), tampered=Buffer.from(file);
+ tampered[tampered.length-1]^=1;
+ assert.equal((await f.request('POST',uploadRoute,tampered,admin)).data.error.code,'INVALID_UPDATE_APK');
+ assert.equal((await f.request('POST',uploadRoute,file.subarray(0,-1),admin)).data.error.code,'INVALID_UPDATE_APK');
+ const hasPartialUpload=()=>fs.readdirSync(directory).some(name=>name.startsWith('.upload-'));
+ const waitUntil=async predicate=>{
+  for (let attempts=0;attempts<100&&!predicate();attempts++) await new Promise(resolve=>setTimeout(resolve,10));
+  assert.ok(predicate());
+ };
+ const interrupted=http.request({host:'127.0.0.1',port:f.port,path:uploadRoute,method:'POST',
+  headers:{Host:'localhost','Content-Type':'application/octet-stream','Content-Length':file.length,...admin}});
+ interrupted.on('error',()=>{});
+ try {
+  interrupted.write(file.subarray(0,-1));
+  await waitUntil(hasPartialUpload);
+ } finally { interrupted.destroy(); }
+ await waitUntil(()=>!hasPartialUpload());
+ assert.ok(fs.readdirSync(directory).every(name=>!name.startsWith('.upload-')&&!name.startsWith('15-')));
+ fs.unlinkSync(path.join(directory,'15.apk'));
+ fs.unlinkSync(path.join(directory,'15.json'));
+ const uploaded=await f.request('POST',uploadRoute,file,admin);
+ assert.equal(uploaded.status,201,JSON.stringify(uploaded.data));
+ assert.equal(uploaded.data.release.enabled,false);
+ assert.deepEqual(uploaded.data.release.accountNumbers,[]);
+ assert.equal((await f.request('GET',apk(15),undefined,f.auth(alice))).status,404);
+ assert.equal((await f.request('POST',uploadRoute,file,admin)).status,409);
+ const uploadedFile=fs.readdirSync(directory).find(name=>name.startsWith('15-'));
+ assert.equal(fs.statSync(path.join(directory,uploadedFile)).mode&0o777,0o600);
+ assert.equal((await f.request('GET','/'+uploadedFile)).status,404);
+ const lookup=`/api/v1/admin/users?accountNumber=${aliceNumber}`;
+ assert.equal((await f.request('GET',lookup,undefined,f.auth(bob))).status,403);
+ assert.deepEqual((await f.request('GET',lookup,undefined,admin)).data.items.map(user=>user.id),[alice.data.userId]);
+ assert.equal((await publish(12,['90000000'])).data.error.code,'UNKNOWN_ACCOUNT_NUMBER');
+ assert.equal((await publish(12,[aliceNumber,aliceNumber])).status,200);
+ assert.equal((await publish(13,[aliceNumber])).status,200);
+ const offer=async (target,since=11,sdk=35,pkg=packageName)=>{
+  const result=await f.request('GET',check(since,sdk,pkg),undefined,f.auth(target));
+  assert.equal(result.status,200);
+  assert.equal(result.headers['cache-control'],'no-store');
+  const update=result.data.update;
+  return update && JSON.parse(Buffer.from(update.manifest,'base64')).versionCode;
+ };
+ assert.equal(await offer(alice),12);
+ assert.equal(await offer(alice,11,36),13);
+ assert.equal(await offer(alice,12,35),null);
+ assert.equal(await offer(alice,11,35,'org.example.other'),null);
+ assert.equal(await offer(bob),null);
+ assert.equal((await f.request('GET',apk(12))).status,401);
+ assert.equal((await f.request('GET',apk(12),undefined,f.auth(bob))).status,404);
+ assert.equal((await f.request('GET',apk(12),undefined,{...f.auth(bob),'X-Suiji-User':alice.data.userId})).status,409);
+ const download=await f.request('GET',apk(12),undefined,f.auth(alice));
+ assert.equal(download.status,200);
+ assert.equal(download.data,payload(12));
+ assert.equal(download.headers['content-type'],'application/vnd.android.package-archive');
+ assert.equal(download.headers['x-suiji-user'],alice.data.userId);
+ assert.equal((await publish(12,[],'all')).status,200);
+ assert.equal(await offer(bob),12);
+ assert.equal((await publish(12,[],'all',false)).status,200);
+ assert.equal(await offer(bob),null);
+ assert.equal((await f.request('GET',apk(12),undefined,f.auth(alice))).status,404);
+ assert.equal((await publish(15,[aliceNumber])).status,200);
+ assert.equal(await offer(alice),15);
+ assert.equal(await offer(bob),null);
+ assert.equal((await f.request('GET',apk(15),undefined,f.auth(bob))).status,404);
+ assert.equal((await f.request('GET',apk(15),undefined,f.auth(alice))).data,payload(15));
+ assert.equal((await publish(15,[],'selected',false)).status,200);
+});
+test('profile display names can repeat without changing account IDs or login names',async t=>{
+ const f=await fixture(t);
+ const alice=await f.login(),bob=await f.login('bob');
+ const me='/api/v1/auth/me',profile='/api/v1/auth/profile';
+ assert.equal(alice.data.displayName,'alice');
+ assert.match(alice.data.accountNumber,/^[1-9][0-9]{7}$/);
+ assert.match(bob.data.accountNumber,/^[1-9][0-9]{7}$/);
+ assert.notEqual(alice.data.accountNumber,bob.data.accountNumber);
+ assert.equal((await f.request('GET',me,undefined,f.auth(alice))).data.accountNumber,alice.data.accountNumber);
+ assert.equal((await f.request('POST',profile,{displayName:'小记'})).status,401);
+ assert.equal((await f.request('POST',profile,{displayName:'  '},f.auth(alice))).status,400);
+ assert.equal((await f.request('POST',profile,{displayName:'小记'},{...f.auth(alice),'X-Suiji-User':'bob'})).status,409);
+ const updated=await f.request('POST',profile,{displayName:' 小记 ',userId:'bob'},f.auth(alice));
+ assert.equal(updated.status,200);
+ assert.equal(updated.data.userId,alice.data.userId);
+ assert.equal(updated.data.accountNumber,alice.data.accountNumber);
+ assert.equal(updated.data.username,alice.data.username);
+ assert.equal(updated.data.displayName,'小记');
+ assert.equal((await f.request('GET',me,undefined,f.auth(bob))).data.displayName,'bob');
+ assert.equal((await f.request('POST',profile,{displayName:'小记'},f.auth(bob))).data.displayName,'小记');
+ const signedInAgain=await f.login();
+ assert.equal(signedInAgain.data.displayName,'小记');
+ assert.equal(signedInAgain.data.accountNumber,alice.data.accountNumber);
+ assert.notEqual(signedInAgain.data.userId,bob.data.userId);
+});
+test('database upgrade assigns one permanent number to each existing or new user',t=>{
+ const root=path.resolve(process.env.TEST_WORK_DIR||'work');
+ fs.mkdirSync(root,{recursive:true});
+ const dir=fs.mkdtempSync(path.join(root,'user-numbers-')),file=path.join(dir,'old.sqlite');
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const old=new DatabaseSync(file);
+ old.exec('CREATE TABLE users(id TEXT PRIMARY KEY,username TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,created_at INTEGER NOT NULL)');
+ const add=old.prepare('INSERT INTO users VALUES(?,?,?,?)');
+ add.run('legacy-a','legacy-a',passwordHash,0);
+ add.run('legacy-b','legacy-b',passwordHash,1);
+ old.close();
+
+ const db=openDatabase(file);
+ const numbers=()=>db.prepare('SELECT user_id,number FROM user_numbers ORDER BY number').all();
+ const previous=numbers();
+ assert.deepEqual(previous.map(row=>row.user_id),['legacy-a','legacy-b']);
+ assert.notEqual(previous[0].number,previous[1].number);
+ assert.throws(()=>db.prepare('INSERT INTO user_numbers(user_id) VALUES(?)').run('legacy-a'),/UNIQUE constraint failed/);
+ createUser(db,{id:'new-user',username:'new-user',passwordHash});
+ const updated=numbers();
+ assert.deepEqual(updated.slice(0,2),previous);
+ assert.equal(updated[2].user_id,'new-user');
+ assert.equal(new Set(updated.map(row=>row.number)).size,3);
+ db.close();
+
+ const reopened=openDatabase(file);
+ try{
+  assert.deepEqual(reopened.prepare('SELECT user_id,number FROM user_numbers ORDER BY number').all(),updated);
+ }finally{reopened.close();}
+});
 test('administrators create and disable regular users without gaining ledger access',async t=>{
- const f=await fixture(t,{enableTestAccounts:true});
+ const f=await fixture(t);
  createUser(f.db,{id:'administrator',username:'administrator',passwordHash,administrator:true});
  const regular=await f.login();
  const admin=await f.login('administrator','cookie');
  const cookie=admin.headers['set-cookie'].map(value=>value.split(';')[0]).join('; ');
  const adminHeaders={Cookie:cookie,Origin:'http://localhost','X-CSRF-Token':admin.data.csrfToken};
- const testUser=await f.request('POST','/api/v1/auth/login',{mode:'token',username:'test',password:demoPassword});
  assert.equal(admin.data.role,'admin');
  assert.equal(regular.data.role,'user');
- assert.equal(testUser.data.role,'test');
  const accounts='/api/v1/admin/users';
  assert.equal((await f.request('GET',accounts)).status,401);
  assert.equal((await f.request('GET',accounts,undefined,f.auth(regular))).status,403);
- assert.equal((await f.request('GET',accounts,undefined,f.auth(testUser))).status,403);
  const page=await f.request('GET',accounts+'?limit=1',undefined,adminHeaders);
  assert.equal(page.status,200);
  assert.equal(page.data.items.length,1);
@@ -51,86 +223,20 @@ test('administrators create and disable regular users without gaining ledger acc
  assert.equal((await f.request('GET','/api/v1/transactions/'+row.id,undefined,f.auth(fresh))).status,200);
  assert.equal((await f.request('GET','/api/v1/auth/me',undefined,f.auth(added))).status,401);
 });
-test('public test logins use isolated memory ledgers with restricted permissions', async t=>{
- const f=await fixture(t,{enableTestAccounts:true});
- const loginTest=(mode='token',password=demoPassword)=>f.request('POST','/api/v1/auth/login',{
-  username:'test',password,mode,
- },mode==='cookie'?{Origin:'http://localhost'}:{});
- assert.throws(()=>createUser(f.db,{id:'reserved',username:'TEST',passwordHash}),/保留的测试账号/);
- assert.equal((await loginTest('token','wrong')).status,401);
- const native=await loginTest(),web=await loginTest('cookie'),normal=await f.login();
- assert.equal(native.status,200);
- assert.equal(native.data.demo,true);
- assert.equal(web.data.username,'test');
- assert.notEqual(native.data.userId,web.data.userId);
- const cookie=web.headers['set-cookie'].map(value=>value.split(';')[0]).join('; ');
- const row=transaction({note:'临时账目'});
- assert.equal((await f.request('POST','/api/v1/transactions',row,f.write(native))).status,201);
- const privateRow=transaction({note:'正式账号账目'});
- assert.equal((await f.request('POST','/api/v1/transactions',privateRow,f.write(normal))).status,201);
- assert.equal((await f.request('GET','/api/v1/transactions/'+privateRow.id,undefined,f.auth(native))).status,404);
- assert.equal((await f.request('GET','/api/v1/transactions',undefined,{Cookie:cookie})).data.total,0);
- assert.equal((await f.request('POST','/api/v1/transactions',row,{Cookie:cookie,Origin:'http://localhost'})).status,403);
- const webWrite={Cookie:cookie,Origin:'http://localhost','X-CSRF-Token':web.data.csrfToken,'Idempotency-Key':randomUUID()};
- assert.equal((await f.request('POST','/api/v1/transactions',row,webWrite)).status,201);
- assert.equal((await f.request('GET','/api/v1/statistics',undefined,f.auth(native))).data.totals.expense,1250);
- for(const [method,endpoint,body] of [
-  ['POST','auth/password',{}],['GET','auth/sessions'],['DELETE','auth/sessions/'+normal.data.sessionId],
-  ['GET','backups/export'],['POST','backups/restore',{}],
- ]){
-  const response=await f.request(method,'/api/v1/'+endpoint,body,f.auth(native));
-  assert.equal(response.status,403);
-  assert.equal(response.data.error.code,'TEST_RESTRICTED');
- }
- const batch={operations:Array.from({length:100},()=>({entity:'transaction',action:'create',data:transaction()}))};
- assert.equal((await f.request('POST','/api/v1/batch',batch,f.write(native))).data.error.code,'TEST_LIMIT');
- assert.equal((await f.request('GET','/api/v1/transactions',undefined,f.auth(native))).data.total,1);
- assert.equal(f.db.prepare('SELECT count(*) AS n FROM users').get().n,2);
- assert.equal(f.db.prepare('SELECT count(*) AS n FROM transactions_v1').get().n,1);
- assert.equal(f.db.prepare('SELECT count(*) AS n FROM api_sessions').get().n,1);
- assert.equal((await f.request('POST','/api/v1/auth/logout',{},webWrite)).status,200);
- assert.equal((await f.request('GET','/api/v1/snapshot',undefined,{Cookie:cookie})).status,401);
- assert.equal((await f.request('GET','/api/v1/transactions',undefined,f.auth(native))).data.total,1);
- assert.equal((await f.request('GET','/api/v1/transactions',undefined,f.auth(await loginTest()))).data.total,0);
- f.advance(1001);
- const rotated=await f.request('POST','/api/v1/auth/refresh',{mode:'token',refreshToken:native.data.refreshToken});
- assert.equal(rotated.data.demo,true);
- assert.equal((await f.request('GET','/api/v1/transactions',undefined,f.auth(rotated))).data.total,1);
- f.advance(9000);
- assert.equal((await f.request('POST','/api/v1/auth/refresh',{mode:'token',refreshToken:rotated.data.refreshToken})).status,401);
-});
-
-test('disabled public test login issues no session', async t=>{
- const f=await fixture(t,{enableTestAccounts:false});
- const body={username:'test',password:demoPassword};
+test('obsolete public login and session tokens cannot open a ledger', async t=>{
+ const f=await fixture(t,{enableTestAccounts:true,testAccountPassword:password});
+ assert.throws(()=>createUser(f.db,{id:'reserved',username:'TEST',passwordHash}),/用户名不可用/);
  for(const mode of ['cookie','token']){
-  const result=await f.request('POST','/api/v1/auth/login',{...body,mode},{Origin:'http://localhost'});
-  assert.equal(result.status,403);
-  assert.equal(result.data.error.code,'TEST_DISABLED');
-  assert.equal(result.headers['set-cookie'],undefined);
+  const response=await f.request('POST','/api/v1/auth/login',{username:'test',password,mode},{Origin:'http://localhost'});
+  assert.equal(response.status,401);
+  assert.equal(response.data.error.code,'INVALID_CREDENTIALS');
+  assert.equal(response.headers['set-cookie'],undefined);
  }
+ const oldToken='demo.'+randomToken();
+ assert.equal((await f.request('GET','/api/v1/snapshot',undefined,{Authorization:'Bearer '+oldToken})).status,401);
+ assert.equal((await f.request('POST','/api/v1/auth/refresh',{mode:'token',refreshToken:oldToken})).status,401);
  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM api_sessions').get().count,0);
  assert.equal((await f.login()).data.role,'user');
-});
-
-test('an enabled public demo requires a configured password', ()=>{
- const db=openDatabase(':memory:');
- try {
-  assert.throws(()=>createApp({db,enableTestAccounts:true,testAccountPassword:''}),/TEST_ACCOUNT_PASSWORD/);
- } finally { db.close(); }
-});
-
-test('enabled public test logins have an independent per-address rate limit', async t=>{
- const f=await fixture(t,{enableTestAccounts:true});
- const loginTest=()=>f.request('POST','/api/v1/auth/login',{username:'test',password:demoPassword,mode:'token'});
- for(let i=0;i<6;i++)assert.equal((await loginTest()).status,200);
- const limited=await loginTest();
- assert.equal(limited.status,429);
- assert.equal(limited.data.error.code,'RATE_LIMITED');
- assert.equal(limited.headers['retry-after'],'900');
- assert.equal((await f.login()).data.role,'user');
- f.advance(15*60000);
- assert.equal((await loginTest()).status,200);
 });
 test('web and native clients share transactions, cents-based statistics and pagination',async t=>{const f=await fixture(t),native=await f.login(),web=await f.login('alice','cookie'),cookie=web.headers['set-cookie'].map(v=>v.split(';')[0]).join('; '),webHeaders={Cookie:cookie,Origin:'http://localhost','X-CSRF-Token':web.data.csrfToken,'Idempotency-Key':randomUUID()};assert.equal(web.data.accessToken,undefined);assert.match(web.headers['set-cookie'][0],/HttpOnly.*SameSite=Strict/);const row=transaction();assert.equal((await f.request('POST','/api/v1/transactions',row,webHeaders)).status,201);const other=[transaction({kind:'income',cents:100000,category:'salary'}),transaction({kind:'refund',cents:250}),transaction({kind:'transfer',cents:50000,category:''})];for(const o of other)assert.equal((await f.request('POST','/api/v1/transactions',o,f.write(native))).status,201);const list=await f.request('GET','/api/v1/transactions?limit=2&page=1',undefined,f.auth(native));assert.equal(list.data.total,4);assert.equal(list.data.hasMore,true);assert.equal(list.data.items.length,2);assert.equal((await f.request('GET','/api/v1/transactions?kind=refund',undefined,f.auth(native))).data.items.length,1);const stats=await f.request('GET','/api/v1/statistics?start=2026-11-01&end=2026-11-30&period=day',undefined,f.auth(native));assert.equal(stats.data.totals.income,100000);assert.equal(stats.data.totals.expense,1000);assert.equal(stats.data.totals.net,99000);assert.equal(stats.data.expenseGroups[0].name,'餐饮');assert.equal((await f.request('GET','/api/v1/snapshot',undefined,{Cookie:cookie})).data.data.records.length,4);});
 test('idempotency, version conflicts, atomic batches and per-user isolation',async t=>{const f=await fixture(t),a=await f.login(),b=await f.login('bob'),row=transaction(),key=randomUUID();const first=await f.request('POST','/api/v1/transactions',row,f.write(a,key)),again=await f.request('POST','/api/v1/transactions',row,f.write(a,key));assert.equal(first.status,201);assert.equal(again.headers['idempotency-replayed'],'true');assert.equal((await f.request('GET','/api/v1/transactions',undefined,f.auth(a))).data.total,1);assert.equal((await f.request('POST','/api/v1/transactions',{...row,cents:100},f.write(a,key))).status,409);assert.equal((await f.request('GET','/api/v1/transactions/'+row.id,undefined,f.auth(b))).status,404);assert.equal((await f.request('GET','/api/v1/transactions?userId=alice',undefined,f.auth(b))).data.total,0);const changed=await f.request('PATCH','/api/v1/transactions/'+row.id,{version:1,cents:1500},f.write(a));assert.equal(changed.data.data.version,2);const conflict=await f.request('PATCH','/api/v1/transactions/'+row.id,{version:1,cents:2000},f.write(a));assert.equal(conflict.status,409);assert.equal(conflict.data.error.code,'VERSION_CONFLICT');assert.equal(conflict.data.error.details.current.cents,1500);const valid=transaction(),invalid=transaction({category:'missing'});assert.equal((await f.request('POST','/api/v1/batch',{operations:[{entity:'transaction',action:'create',id:valid.id,data:valid},{entity:'transaction',action:'create',id:invalid.id,data:invalid}]},f.write(a))).status,400);assert.equal((await f.request('GET','/api/v1/transactions/'+valid.id,undefined,f.auth(a))).status,404);assert.equal((await f.request('POST','/api/v1/transactions',transaction(),f.auth(a))).status,400);});
@@ -149,6 +255,7 @@ test('the published page supports text imports without an Excel parser', async t
   assert.equal(page.status, 200);
   assert.match(page.data, /id="file-input" accept="\.csv,\.tsv,\.json"/);
   assert.doesNotMatch(page.data, /xlsx|SheetJS/i);
+  assert.doesNotMatch(page.data, /测试账号|<code>test<\/code>/);
   assert.equal((await f.request('GET', '/vendor/xlsx.full.min.js')).status, 404);
 });
 
@@ -615,13 +722,10 @@ test('mini-program local credentials and offline drafts are isolated by server a
   await assert.rejects(() => oneQueue.flush(), /其他账号/);
   assert.equal((await oneQueue.load()).length, 1);
 
-  await one.acceptTokens({userId:'temporary-account',demo:true,accessToken:'temporary-token'});
-  const temporaryQueue = createOutbox(one, 'temporary-account');
-  await temporaryQueue.enqueue(draft);
-  assert.equal((await temporaryQueue.load()).length, 1);
+  assert.throws(()=>one.acceptTokens({userId:'temporary-account',demo:true,accessToken:'temporary-token'}),
+    error=>error.code==='ACCOUNT_UNSUPPORTED');
+  assert.equal(one.getTokens().userId,'other-account');
   assert.ok(![...data].some(([key,value])=>key.includes('temporary-account')||JSON.stringify(value).includes('temporary-token')));
-  await one.setTokens(null);
-  await assert.rejects(() => temporaryQueue.flush(), /其他账号/);
 });
 
 test('OpenAPI documents required batch fields and guarded operation failures', () => {

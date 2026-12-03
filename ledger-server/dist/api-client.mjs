@@ -3,6 +3,7 @@ export class ApiError extends Error {
 }
 
 const accountChanged=()=>new ApiError(409,{code:'ACCOUNT_CHANGED',message:'当前会话账号已变化，请重新载入账本'});
+const binaryBody=body=>typeof Blob!=='undefined'&&body instanceof Blob;
 const tokenRefreshes=new Map();
 function shareRefresh(key,work,accept){
  if(!key)return Promise.resolve().then(work).then(accept);
@@ -20,8 +21,14 @@ export class SuijiClient {
   this.baseUrl=baseUrl.replace(/\/$/,'');this.mode=mode;this.getTokens=getTokens;this.setTokens=setTokens;this.makeId=makeId;
   this.generation=0;this.refreshing=null;this.tokenWrites=Promise.resolve();this.csrfToken='';
   this.transport=transport||(async({url,method,headers,body})=>{
-   const r=await fetch(url,{method,headers,credentials:'include',body:body===undefined?undefined:JSON.stringify(body)});
-   const data=await r.json();
+   const binary=binaryBody(body);
+   const r=await fetch(url,{method,headers,credentials:'include',body:body===undefined||binary?body:JSON.stringify(body)});
+   let data;
+   try{data=await r.json();}
+   catch(error){
+    if(!binary||r.ok)throw error;
+    data={error:{message:r.status===413?'上传超过服务器大小限制':r.status===408||r.status===504?'上传超时，请重试':'上传失败，请重试'}};
+   }
    return{status:r.status,data,userId:r.headers.get('X-Suiji-User')};
   });
  }
@@ -43,7 +50,7 @@ export class SuijiClient {
   if(expectedUserId&&this.mode==='token'&&tokens?.userId!==expectedUserId)throw accountChanged();
   const userId=expectedUserId||tokens?.userId;
   const headers={};
-  if(body!==undefined)headers['Content-Type']='application/json';
+  if(body!==undefined)headers['Content-Type']=binaryBody(body)?'application/octet-stream':'application/json';
   if(key)headers['Idempotency-Key']=key;
   if(this.mode==='token'&&tokens?.accessToken)headers.Authorization='Bearer '+tokens.accessToken;
   if(this.mode==='cookie'&&method!=='GET'&&this.csrfToken)headers['X-CSRF-Token']=this.csrfToken;
@@ -75,7 +82,8 @@ export class SuijiClient {
   return result;
  }
  acceptTokens(value,generation=this.generation){
-  return this.updateTokens({accessToken:value.accessToken,refreshToken:value.refreshToken,userId:value.userId,sessionId:value.sessionId,...(value.demo===true?{demo:true}:{})},generation,value.csrfToken||'');
+  if(value.demo===true)throw new ApiError(403,{code:'ACCOUNT_UNSUPPORTED',message:'请使用正式账号登录'});
+  return this.updateTokens({accessToken:value.accessToken,refreshToken:value.refreshToken,userId:value.userId,sessionId:value.sessionId},generation,value.csrfToken||'');
  }
  async refresh(expectedUserId){
   if(this.refreshing)return this.refreshing;

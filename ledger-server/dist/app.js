@@ -1,5 +1,6 @@
 import {SuijiClient} from './api-client.mjs';
 import {showUserManagement} from './admin-ui.mjs';
+import {showReleaseManagement} from './update-admin.mjs';
 import {VERSION,kinds,defaults,uid,money,cents,validDate,checkRecord,summarize,groups,duplicateStatus,parseCSV,exportCSV,detectHeader,detectColumns,mapImport,validateBackup,amountJSON,MAX_BACKUP_BYTES} from './core.mjs';
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -25,14 +26,14 @@ async function commit(operations){
  try{
   await submitWrite('/batch',{operations});
   sameAccount(epoch);
-  $('#sync-status').textContent=session.demo?'已更新临时账本':'已保存到服务器';
+  $('#sync-status').textContent='已保存到服务器';
   void pullChanges().then(changed=>{if(changed)renderSynced();}).catch(()=>{});
   return true;
  }catch(error){
   if(epoch!==accountEpoch)return false;
   const action=error.status===409&&error.code!=='ACCOUNT_CHANGED'?{label:'载入最新账目',run:()=>reloadLedger().catch(()=>{})}:null;
   toast(error.message,true,action);
-  if(error.status===401)showLogin(session?.demo?'测试会话已结束，临时账本已丢弃。':'登录已过期，请重新登录。未保存的草稿仍在此浏览器中。');
+  if(error.status===401)showLogin('登录已过期，请重新登录。未保存的草稿仍在此浏览器中。');
   return false;
  }finally{if(epoch===accountEpoch)saving=false;}
 }
@@ -58,7 +59,7 @@ function applyDemoOperations(operations){
   }
  }
 }
-function persistDraft(){if(demo||session?.demo){$('#draft-status').textContent='草稿仅在当前页面暂存';return;}try{localStorage.setItem(DRAFT,JSON.stringify(drafts));$('#draft-status').textContent='草稿已保留';}catch{$('#draft-status').textContent='草稿未能保存';}}
+function persistDraft(){if(demo){$('#draft-status').textContent='草稿仅在当前页面暂存';return;}try{localStorage.setItem(DRAFT,JSON.stringify(drafts));$('#draft-status').textContent='草稿已保留';}catch{$('#draft-status').textContent='草稿未能保存';}}
 function catName(id){return data.categories.find(c=>c.id===id)?.name??'内部转账';}
 function catOptions(kind,selected='',empty=true){const type=kind==='income'?'income':'expense';return (empty?'<option value="">选择分类</option>':'')+data.categories.filter(c=>c.type===type).map(c=>`<option value="${esc(c.id)}" ${selected===c.id?'selected':''}>${esc(c.name)}</option>`).join('');}
 function kindOptions(selected){return (selected?'':'<option value="">选择收支类型</option>')+Object.entries(kinds).map(([id,n])=>`<option value="${id}" ${id===selected?'selected':''}>${n}</option>`).join('');}
@@ -155,7 +156,7 @@ async function api(url,options={}){
 }
 function showLogin(message=''){
  accountEpoch++;webClient.invalidate();session=null;DRAFT='';revision=0;ledgerWork=Promise.resolve();pulling=null;saving=false;
- testPending.clear();setTestAccountUI(false);adminButton.hidden=true;
+ adminButton.hidden=true;releaseButton.hidden=true;
  entityVersions.clear();demo=false;savedData=null;savedDrafts=null;importState=null;
  data={version:VERSION,records:[],categories:structuredClone(defaults)};drafts=[newDraft(),newDraft(),newDraft()];
  document.body.classList.add('auth-pending');$('#login-screen').hidden=false;$('#login-error').textContent=message;
@@ -202,13 +203,8 @@ async function reloadLedger(){
   throw error;
  }
 }
-function loadUserDrafts(){if(session.demo){drafts=[newDraft(),newDraft(),newDraft()];return;}DRAFT='suiji.server.drafts.'+session.userId;try{const value=JSON.parse(localStorage.getItem(DRAFT)||'null');drafts=Array.isArray(value)&&value.length<=1000?value.map(d=>({...newDraft(),...d})):[newDraft(),newDraft(),newDraft()];}catch{drafts=[newDraft(),newDraft(),newDraft()];}}
-function setTestAccountUI(active){
- $('#test-account-notice').hidden=!active;
- for(const id of ['demo-btn','export-btn','import-btn','export-csv','storage-help'])$('#'+id).hidden=active;
- $('#draft-status').textContent=active?'草稿仅在当前页面暂存':'草稿自动保留';
-}
-async function enterAccount(info){const epoch=accountEpoch;session=info;loadUserDrafts();await reloadLedger();sameAccount(epoch);setTestAccountUI(info.demo===true);adminButton.hidden=info.role!=='admin';$('#account-btn').textContent=info.username;$('#login-password').value='';$('#login-screen').hidden=true;document.body.classList.remove('auth-pending');navigate('ledger');renderAll();void recoverPending();}
+function loadUserDrafts(){DRAFT='suiji.server.drafts.'+session.userId;try{const value=JSON.parse(localStorage.getItem(DRAFT)||'null');drafts=Array.isArray(value)&&value.length<=1000?value.map(d=>({...newDraft(),...d})):[newDraft(),newDraft(),newDraft()];}catch{drafts=[newDraft(),newDraft(),newDraft()];}}
+async function enterAccount(info){if(info.demo)throw Error('请使用正式账号登录');const epoch=accountEpoch;session=info;loadUserDrafts();await reloadLedger();sameAccount(epoch);adminButton.hidden=info.role!=='admin';releaseButton.hidden=adminButton.hidden;$('#account-btn').textContent=info.username;$('#login-password').value='';$('#login-screen').hidden=true;document.body.classList.remove('auth-pending');navigate('ledger');renderAll();void recoverPending();}
 async function boot(){const epoch=accountEpoch;try{const info=await api('/api/v1/auth/me');sameAccount(epoch);await enterAccount(info);}catch(e){if(epoch===accountEpoch)showLogin(e.status===401?'':e.message);}}
 $('#login-form').onsubmit=async event=>{
  event.preventDefault();
@@ -239,16 +235,12 @@ adminButton.textContent='用户管理';
 adminButton.hidden=true;
 adminButton.onclick=()=>showUserManagement({api,modal,escape:esc});
 $('#account-btn').before(adminButton);
-$('#account-btn').addEventListener('click',event=>{
- if(!session?.demo)return;
- event.stopImmediatePropagation();
- modal('测试账号','<p>此账本仅在当前测试会话中有效，退出后会清空。</p><button id="test-retry-pending" class="text-btn">确认上次保存结果</button>','<button class="btn secondary" data-close>关闭</button><button id="test-logout-btn" class="btn primary">退出登录</button>');
- $('#test-retry-pending').onclick=()=>recoverPending(true);
- $('#test-logout-btn').onclick=async()=>{
-  try{await api('/api/v1/auth/logout',{method:'POST',body:{}});announceAccountChange();showLogin('已退出测试账号，临时账本已清空。');}
-  catch(error){if(error.status===401)showLogin('测试会话已结束。');else toast(error.message,true);}
- };
-},true);
+const releaseButton=document.createElement('button');
+releaseButton.className='text-btn';
+releaseButton.textContent='版本管理';
+releaseButton.hidden=true;
+releaseButton.onclick=()=>showReleaseManagement({api,modal,escape:esc});
+$('#account-btn').before(releaseButton);
 const originalRefresh=webClient.refresh.bind(webClient);
 const cookieLock=work=>navigator.locks?navigator.locks.request('suiji-cookie-refresh',work):work();
 webClient.refresh=expectedUserId=>{
@@ -306,14 +298,7 @@ function pullChanges(){
  return work;
 }
 function shape(entity,o){return entity==='category'?{name:o.name,type:o.type}:{date:o.date,kind:o.kind,cents:o.cents,category:o.kind==='transfer'?'':o.category,note:o.note||'',source:o.source||'',externalId:o.externalId||''};}
-const testPending=new Map();
-async function accessPending(owner,action,temporary){
- if(temporary){
-  let record=testPending.get(owner);
-  if(action?.create&&!record){record=action.create;testPending.set(owner,record);}
-  if(action?.remove===record?.key)testPending.delete(owner);
-  return record;
- }
+async function accessPending(owner,action){
  return new Promise((resolve,reject)=>{
   const request=indexedDB.open('suiji-pending-v1',1);
   request.onupgradeneeded=()=>request.result.createObjectStore('writes');
@@ -337,31 +322,31 @@ function pendingError(message='保存结果待确认，请在账号菜单重试�
  return Object.assign(Error(message),{code:'WRITE_PENDING'});
 }
 async function submitWrite(path,body){
- const epoch=accountEpoch,owner=session?.userId,temporary=session?.demo;
+ const epoch=accountEpoch,owner=session?.userId;
  if(!owner)throw accountError();
  const record={path,body,key:uid(),createdAt:Date.now()};
  let persisted;
- try{persisted=await accessPending(owner,{create:record},temporary);}catch(error){throw Error('无法在浏览器记录本次操作，请释放存储空间后重试。',{cause:error});}
+ try{persisted=await accessPending(owner,{create:record});}catch(error){throw Error('无法在浏览器记录本次操作，请释放存储空间后重试。',{cause:error});}
  sameAccount(epoch);
  if(persisted.key!==record.key){
   if(persisted.path!==path||JSON.stringify(persisted.body)!==JSON.stringify(body))throw pendingError();
-  return confirmWrite(owner,persisted,epoch,temporary);
+  return confirmWrite(owner,persisted,epoch);
  }
- return confirmWrite(owner,record,epoch,temporary);
+ return confirmWrite(owner,record,epoch);
 }
-async function confirmWrite(owner,record,epoch,temporary){
+async function confirmWrite(owner,record,epoch){
  if(Date.now()-record.createdAt>=7*86400000)throw pendingError('上次保存已超过安全重试期限，请先核对账本。');
  sameAccount(epoch);
  let result;
  try{result=await api('/api/v1'+record.path,{method:'POST',body:record.body,key:record.key});}
  catch(error){
   const terminal=error.status>=400&&error.status<500&&![401,408,429].includes(error.status)&&error.code!=='ACCOUNT_CHANGED';
-  if(terminal)await accessPending(owner,{remove:record.key},temporary);
+  if(terminal)await accessPending(owner,{remove:record.key});
   if(terminal||error.status===401||error.code==='ACCOUNT_CHANGED')throw error;
   $('#sync-status').textContent='保存结果待确认';
   throw pendingError();
  }
- try{await accessPending(owner,{remove:record.key},temporary);}
+ try{await accessPending(owner,{remove:record.key});}
  catch{throw pendingError('服务端已确认提交，浏览器未能清除待确认状态，请在账号菜单重试。');}
  sameAccount(epoch);
  if(record.path==='/backups/restore'){
@@ -371,20 +356,20 @@ async function confirmWrite(owner,record,epoch,temporary){
  return result;
 }
 async function recoverPending(explicit=false){
- const epoch=accountEpoch,owner=session?.userId,temporary=session?.demo;
+ const epoch=accountEpoch,owner=session?.userId;
  if(!owner||saving||demo)return;
  let ownsSaving=false;
  try{
-  const record=await accessPending(owner,undefined,temporary);
+  const record=await accessPending(owner,undefined);
   sameAccount(epoch);
   if(!record){if(explicit)toast('没有待确认的保存');return;}
   if(saving)return;
   ownsSaving=saving=true;
   if(explicit&&Date.now()-record.createdAt>=7*86400000){
-   if(confirm('上次保存已过安全重试期限。确认核对过账本后，清除这条待确认状态？'))await accessPending(owner,{remove:record.key},temporary);
+   if(confirm('上次保存已过安全重试期限。确认核对过账本后，清除这条待确认状态？'))await accessPending(owner,{remove:record.key});
    return;
   }
-  const result=await confirmWrite(owner,record,epoch,temporary);
+  const result=await confirmWrite(owner,record,epoch);
   sameAccount(epoch);
   const created=new Set(result.events?.filter(e=>e.entity==='transaction'&&!e.data.deleted).map(e=>e.id));
   if(drafts.some(d=>created.has(d.id))){drafts=drafts.filter(d=>!created.has(d.id));if(!drafts.length)drafts=[newDraft()];persistDraft();}
