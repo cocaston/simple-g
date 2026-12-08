@@ -66,6 +66,14 @@ class MainActivity : Activity() {
     private val speechWorker = Executors.newSingleThreadExecutor()
     private val speechDownloadWorker = Executors.newSingleThreadExecutor()
     private val draftWorker = Executors.newSingleThreadExecutor()
+    private val voicePronunciation: ((Char) -> String)? by lazy {
+        if (Build.VERSION.SDK_INT < 29) null else runCatching {
+            val transliterator = android.icu.text.Transliterator.getInstance("Han-Latin; Latin-ASCII")
+            val cache = mutableMapOf<Char, String>()
+            val read: (Char) -> String = { char -> cache.getOrPut(char) { transliterator.transliterate(char.toString()) } }
+            read
+        }.getOrNull()
+    }
     private val modelWorker = Executors.newSingleThreadExecutor()
     private val updateWorker = Executors.newSingleThreadExecutor()
     private lateinit var ledgerModel: LedgerModel
@@ -683,13 +691,14 @@ class MainActivity : Activity() {
             return
         }
         val snapshot = categories.toList()
-        val draft = VoiceDraftParser.parse(text, work.releasedAt.toLocalDate(), work.query.day, snapshot)
+        val draft = VoiceDraftParser.parse(text, work.releasedAt.toLocalDate(), work.query.day, snapshot, voicePronunciation)
         if (!draft.readyToSave) {
             discardVoice(work, if (draft.hasSeveralEntries) "听到多个金额，请每次说一笔。" else "没有识别到可记账的信息。")
             return
         }
-        val choices = if (ledgerModel.installed) VoiceDraftParser.categoryChoices(draft, snapshot) else emptyList()
-        if (choices.isEmpty()) {
+        val modelInstalled = ledgerModel.installed
+        val choices = if (modelInstalled) VoiceDraftParser.parentChoices(draft, snapshot, voicePronunciation) else emptyList()
+        if (!modelInstalled || (choices.isEmpty() && draft.activityFragments().isEmpty() && !draft.canInferParent(snapshot))) {
             acceptVoiceDraft(work, draft, snapshot)
         } else draftWorker.execute {
             val enhanced = runCatching { ledgerModel.supplement(draft, snapshot, choices) }.getOrDefault(draft)

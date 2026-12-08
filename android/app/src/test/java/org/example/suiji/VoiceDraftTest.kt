@@ -1,5 +1,6 @@
 package org.example.suiji
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import java.time.LocalDate
@@ -125,6 +126,20 @@ class VoiceDraftTest {
         assertEquals(2850L, draft("今天叫滴滴用了二十八块五").cents)
     }
 
+    @Test fun recognizesSpokenFenAfterJiaoWithoutTheUnit() {
+        for (amount in listOf("两块六毛一", "两块六毛一分", "2块6毛1", "两元六角一")) {
+            val ride = draft("今天骑共享单车花了$amount")
+            assertFalse(amount, ride.hasSeveralEntries)
+            val entry = requireNotNull(ride.toEntry("bike-ride"))
+            assertEquals(amount, 261L, entry.cents)
+            assertEquals(amount, "骑共享单车", entry.note)
+        }
+        assertEquals(61L, draft("骑车花了六毛一").cents)
+        assertEquals(260L, draft("骑共享单车花了两块六毛一小时").cents)
+        assertTrue(draft("骑车花了两块六毛，停车又付了一元").hasSeveralEntries)
+        assertTrue(draft("骑车花了两块六毛一块钱停车").hasSeveralEntries)
+    }
+
     @Test fun reusesTheOtherSubcategoryAndPreservesSpecificChildren() {
         val available = categories + listOf(
             Category("meals-other", "餐饮/其他", "expense", 1),
@@ -134,6 +149,40 @@ class VoiceDraftTest {
         assertEquals("meals-other", parse("餐饮28.5元").category)
         assertEquals("food", parse("午饭28.5元").category)
         assertEquals("pet", parse("给宠物花了二十元").category)
+    }
+
+    @Test fun correctsCategorySpellingAgainstAccountVocabulary() {
+        val charge = Category("car-charge", "交通 / 电车充电", "expense", 1)
+        val utterance = "今天给电米车充电花了25元"
+        val typo = VoiceDraftParser.parse(utterance, now, null, categories + charge)
+        val entry = requireNotNull(typo.toEntry("charge"))
+        assertEquals("交通 / 其他", typo.fallbackCategory?.name)
+        assertEquals(2500L, entry.cents)
+        assertEquals("给电米车充电", entry.note)
+        assertEquals("交通 / 其他", VoiceDraftParser.parse("交通：$utterance", now, null, categories + charge).fallbackCategory?.name)
+        assertEquals("交通 / 其他", VoiceDraftParser.parse("给电车电花了25元", now, null, categories + charge).fallbackCategory?.name)
+        assertEquals("给电瓶车充电", VoiceDraftParser.parse("给电瓶车充电花了25元", now, null, categories + charge).note)
+        val homophone = VoiceDraftParser.parse("给电车冲电花了25元", now, null, categories + charge) { char ->
+            if (char == '充' || char == '冲') "chong" else char.toString()
+        }
+        assertEquals("car-charge", homophone.category)
+        assertEquals("给电车充电", homophone.note)
+
+        val parent = Category("charging", "电车充电", "expense", 1)
+        val child = Category("fast-charge", "电车充电 / 快充", "expense", 1)
+        val parentMatch = VoiceDraftParser.parse(utterance, now, null, categories + listOf(parent, child))
+        assertEquals("电车充电 / 其他", parentMatch.fallbackCategory?.name)
+
+        val exact = Category("exact", "交通 / 电米车充电", "expense", 1)
+        assertEquals("exact", VoiceDraftParser.parse(utterance, now, null, categories + listOf(charge, exact)).category)
+        val competing = Category("battery-charge", "生活 / 电瓶充电", "expense", 1)
+        val ambiguous = VoiceDraftParser.parse("电车瓶充电花了25元", now, null, categories + listOf(charge, competing))
+        assertEquals("其他 / 其他", ambiguous.fallbackCategory?.name)
+        val short = Category("short", "生活 / 充电", "expense", 1)
+        assertEquals("其他 / 其他", VoiceDraftParser.parse("充米电25元", now, null, categories + short).fallbackCategory?.name)
+        val phone = VoiceDraftParser.parse("买手机充电器25元", now, null, listOf(charge))
+        assertEquals("其他 / 其他", phone.fallbackCategory?.name)
+        assertTrue(VoiceDraftParser.parentChoices(phone, listOf(charge)).isEmpty())
     }
 
     @Test fun fillsBothLevelsWithOtherWhenTheParentIsUnknown() {
@@ -152,12 +201,146 @@ class VoiceDraftTest {
         assertNull(transfer.fallbackCategory)
     }
 
-    @Test fun modelChoicesRequireEvidenceInTheText() {
+    @Test fun modelChoicesUseExistingParentsWithEvidenceInTheText() {
         for (source in listOf("餐饮开销二十八块五", "坐高铁花了一百元", "手工制作花了二十元")) {
-            assertTrue(source, VoiceDraftParser.categoryChoices(draft(source), categories).isEmpty())
+            assertTrue(source, VoiceDraftParser.parentChoices(draft(source), categories).isEmpty())
         }
         val ambiguous = draft("午饭和打车一共花了二十元")
-        assertEquals(setOf("food", "taxi"), VoiceDraftParser.categoryChoices(ambiguous, categories).map(Category::id).toSet())
+        assertEquals(setOf("餐饮", "交通"), VoiceDraftParser.parentChoices(ambiguous, categories).map(VoiceParentChoice::name).toSet())
+    }
+
+    @Test fun acceptsOnlyConsistentModelParentAndItsSpelling() = runBlocking {
+        val car = Category("car", "交通 / 电车充电", "expense", 1)
+        val battery = Category("battery", "生活 / 电瓶充电", "expense", 1)
+        val available = categories + listOf(car, battery)
+        val original = VoiceDraftParser.parse("电车瓶充电花了25元", now, null, available)
+        val choices = VoiceDraftParser.parentChoices(original, available)
+        assertEquals(setOf("交通", "生活"), choices.map(VoiceParentChoice::name).toSet())
+
+        val chooseTransport: (String) -> String = { input ->
+            input.lineSequence().first { it.contains(". 交通（") }.substringBefore('.')
+        }
+        val corrected = original.withModelParent(available, choices, predict = chooseTransport) { "电车充电" }
+        assertEquals(car.id, corrected.category)
+        assertNull(corrected.fallbackCategory)
+        assertEquals("电车充电", corrected.note)
+        assertEquals(original.cents, corrected.cents)
+        assertEquals(original.date, corrected.date)
+        assertEquals(original.kind, corrected.kind)
+        val parentOnly = original.withModelParent(available, choices, predict = chooseTransport) { "完全不同的备注" }
+        assertEquals("交通 / 其他", parentOnly.fallbackCategory?.name)
+        assertEquals(original.note, parentOnly.note)
+
+        for (output in listOf("1", "0", "9")) {
+            assertEquals(original, original.withModelParent(available, choices, predict = { output }) { error("不应校正") })
+        }
+        assertEquals(original, original.withModelParent(available, listOf(VoiceParentChoice("新大类", "测试")),
+            predict = { "1" }) { error("不应校正") })
+        assertEquals("其他 / 其他", corrected.withCategoryFallback(available.filterNot { it.parentName == "交通" }).fallbackCategory?.name)
+    }
+
+    @Test fun acceptsSpellingCorrectionsAndSynonymsWhenTheParentIsAlreadyKnown() = runBlocking {
+        val available = listOf(Category("charging", "电车充电", "expense", 1))
+        val badSpeech = VoiceDraftParser.parse("给电米车充电花了25元", now, null, available)
+        val fixed = badSpeech.withModelParent(available, VoiceDraftParser.parentChoices(badSpeech, available),
+            predict = { error("已有大类") }) { "给电车充电" }
+        assertEquals("电车充电 / 其他", fixed.fallbackCategory?.name)
+        assertEquals("给电车充电", fixed.note)
+
+        val colloquial = VoiceDraftParser.parse("给电瓶车充电花了25元", now, null, available)
+        val choices = VoiceDraftParser.parentChoices(colloquial, available)
+        suspend fun withRewrite(rewrite: String) = colloquial.withModelParent(available, choices,
+            predict = { error("已有大类") }) { rewrite }
+        val equivalent = withRewrite("给电动自行车充电。")
+        assertEquals("给电动自行车充电", equivalent.note)
+        assertEquals(colloquial.category, equivalent.category)
+        assertEquals(colloquial.cents, equivalent.cents)
+        assertEquals(colloquial.date, equivalent.date)
+
+        for (different in listOf("给电车充电", "给电动汽车充电", "给电瓶车换电池")) {
+            assertEquals(different, colloquial.note, withRewrite(different).note)
+        }
+    }
+
+    @Test fun validatesEquivalentNoteTermsWithoutLosingDetails() {
+        assertEquals("买两斤番茄", acceptedVoiceNote("买两斤西红柿", "买两斤西红柿", "买两斤番茄"))
+        assertEquals("叫出租车去高铁站", acceptedVoiceNote("叫的士去高铁站", "叫的士去高铁站", "叫出租车去高铁站"))
+        assertNull(acceptedVoiceNote("买两斤西红柿", "买两斤西红柿", "买三斤番茄"))
+        assertNull(acceptedVoiceNote("给小王买土豆", "给小王买土豆", "给小李买马铃薯"))
+        assertNull(acceptedVoiceNote("叫的士去高铁站", "叫的士去高铁站", "叫出租车"))
+        assertNull(acceptedVoiceNote("买手机充电器", "买手机充电器", "买充电器"))
+    }
+
+    @Test fun infersAnExistingParentWhenRulesFindNoCandidates() = runBlocking {
+        val available = categories + Category("produce", "餐饮 / 生鲜", "expense", 1)
+        val original = VoiceDraftParser.parse("买菜12.9元", now, null, available)
+        assertTrue(VoiceDraftParser.parentChoices(original, available).isEmpty())
+        assertTrue(original.canInferParent(available))
+        val resolved = original.withSemanticParent(available, inferPurpose = { "食品" }, extractObject = { "菜" })
+        assertEquals("餐饮 / 其他", resolved.fallbackCategory?.name)
+        assertEquals("买菜", resolved.note)
+        assertEquals(1290L, resolved.cents)
+        assertEquals(original.date, resolved.date)
+
+        val remaining = available.filterNot { it.parentName == "餐饮" }
+        assertEquals(original, original.withSemanticParent(remaining, inferPurpose = { "食品" }, extractObject = { "菜" }))
+        assertEquals(original, original.withSemanticParent(available, inferPurpose = { "公益" }, extractObject = { "菜" }))
+    }
+
+    @Test fun rejectsSemanticGuessesWithoutAnUnambiguousGroundedObject() = runBlocking {
+        val available = categories + Category("grocery-store", "食材 / 蔬果", "expense", 1)
+        val knife = VoiceDraftParser.parse("买菜刀20元", now, null, available)
+        assertEquals(knife, knife.withSemanticParent(available, inferPurpose = { "食品" }, extractObject = { "菜" }))
+        val pet = VoiceDraftParser.parse("支付猫咪绝育费用100元", now, null, available)
+        assertEquals(pet, pet.withSemanticParent(available, inferPurpose = { "出行" }, extractObject = { "绝育" }))
+        val ambiguous = VoiceDraftParser.parse("买菜20元", now, null, available)
+        assertEquals(ambiguous, ambiguous.withSemanticParent(available, inferPurpose = { "食品" }, extractObject = { "菜" }))
+        assertFalse(draft("今天花了25元").canInferParent(available))
+        assertFalse(draft("午饭25元").canInferParent(available))
+    }
+
+    @Test fun distinguishesAnItemCountFromThePaymentAmount() {
+        val entry = requireNotNull(draft("今天给猫买了三块鸡胸肉，一共30元").toEntry("food"))
+        assertEquals(3000L, entry.cents)
+        assertEquals("给猫买了三块鸡胸肉", entry.note)
+        assertTrue(draft("给猫买鸡胸肉30元，又买猫砂25元").hasSeveralEntries)
+    }
+
+    @Test fun omitsPaymentOnlyAndExplicitlyCorrectedPhrases() {
+        for (source in listOf("微信付了18元", "支付宝扣了18元", "微信支付18元")) {
+            val entry = requireNotNull(draft(source).toEntry("payment"))
+            assertEquals(source, "", entry.note)
+        }
+        val bus = Category("bus", "交通 / 公共交通", "expense", 1)
+        val subway = VoiceDraftParser.parse("不是打车，是坐地铁，花了5元", now, null, categories + bus)
+        assertEquals("坐地铁", subway.note)
+        assertEquals("bus", subway.category)
+        assertEquals(500L, subway.cents)
+        assertEquals("坐地铁", VoiceDraftParser.parse("不是打车而是坐地铁花了5元", now, null, categories + bus).note)
+    }
+
+    @Test fun confirmsTheModelActivityAgainstAnOriginalFragment() = runBlocking {
+        val source = "帮我记一下，今天下班路过便利店，顺手买了一瓶牛奶，微信付了12元"
+        val original = draft(source)
+        val fragments = original.activityFragments()
+        assertEquals(listOf("下班路过便利店", "顺手买了一瓶牛奶"), fragments)
+        val unpunctuated = draft("帮我记一下今天下班路过便利店顺手买了一瓶牛奶微信付了12元")
+        assertEquals(fragments, unpunctuated.activityFragments())
+        val activity = original.selectActivity(fragments, describe = { "便利店买牛奶" }) { prompt ->
+            if ("1. 顺手买了一瓶牛奶" in prompt) "1. 顺手买了一瓶牛奶"
+            else "1. 下班路过便利店\n2. 顺手买了一瓶牛奶"
+        }
+        assertEquals("顺手买了一瓶牛奶", activity)
+        val stored = VoiceDraftParser.withVerifiedActivity(original, requireNotNull(activity), categories)
+        assertEquals(original.cents, stored.cents)
+        assertEquals(original.date, stored.date)
+        assertEquals(original.kind, stored.kind)
+
+        val ride = draft("今早打车去医院复诊，医生说下次再来，最后付了31元")
+        assertEquals("打车去医院复诊", ride.selectActivity(ride.activityFragments(), describe = { "打车" }) { "打车去医院复诊" })
+        assertNull(ride.selectActivity(ride.activityFragments(), describe = { "乘高铁" }) { "打车去医院复诊" })
+        val split = draft("先去买药，再去坐地铁，总共花了20元")
+        assertNull(split.selectActivity(split.activityFragments(), describe = { "坐地铁" }) { "先去买药" })
     }
 
     @Test fun respectsCalendarFallbackAndExplicitDates() {

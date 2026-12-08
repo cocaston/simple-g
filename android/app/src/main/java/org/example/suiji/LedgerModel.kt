@@ -40,22 +40,16 @@ internal class LedgerModel(context: Context) {
         weights.download(network, allowed) { onProgress(downloadProgress) }
     }
 
-    fun supplement(draft: VoiceDraft, categories: List<Category>, possible: List<Category>): VoiceDraft {
-        if (!installed || possible.isEmpty()) return draft
+    fun supplement(draft: VoiceDraft, categories: List<Category>, possible: List<VoiceParentChoice>): VoiceDraft {
+        val fragments = draft.activityFragments()
+        if (!installed || (fragments.isEmpty() && possible.isEmpty() && !draft.canInferParent(categories))) return draft
         engine?.load()
-        val choices = possible.mapIndexed { index, category -> "${index + 1}. ${category.name.take(36)}" }
-        val source = draft.source.replace('\n', ' ').replace('\r', ' ').take(350)
-        val input = "记账原文：$source\n候选分类：\n${choices.joinToString("\n")}"
         return runBlocking {
             val model = Llama.loadModel(file.absolutePath, LlamaConfig(contextSize = 2048, temperature = 0f))
             try {
-                val result = Llama.complete(model, input,
-                    systemPrompt = "你是中文记账助手。只有明确匹配时才选具体子类。只能判断大类时选该大类的其他，大类也不明确或没有对应选项时输出0。只输出编号。",
-                    maxTokens = 12)
-                val index = result.text.trim().toIntOrNull() ?: return@runBlocking draft
-                val selected = possible.getOrNull(index - 1) ?: return@runBlocking draft
-                if (selected.id.isEmpty()) draft.withCategoryFallback(categories, selected.parentName)
-                else draft.copy(category = selected.id, parent = selected.parentName, fallbackCategory = null)
+                interpretVoiceDraft(draft, categories, possible) { input, systemPrompt, maxTokens ->
+                    Llama.complete(model, input, systemPrompt = systemPrompt, maxTokens = maxTokens).text
+                }
             } finally {
                 Llama.releaseModel(model)
             }
