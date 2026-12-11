@@ -681,6 +681,405 @@
         }
       }
     },
+    "/todos": {
+      "get": {
+        "summary": "读取当前账号的待办、标签和分组",
+        "description": "返回待办快照。since 与当前版本一致时省略快照。请求 format=2 时回传 format=2。",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "const": 2
+            }
+          },
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "required": [
+                        "revision",
+                        "items",
+                        "tags"
+                      ],
+                      "properties": {
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "id",
+                              "title",
+                              "parentId",
+                              "notes",
+                              "date",
+                              "time",
+                              "completed",
+                              "completedAt",
+                              "tags"
+                            ],
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "title": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 100
+                              },
+                              "parentId": {
+                                "type": "string"
+                              },
+                              "notes": {
+                                "type": "string",
+                                "maxLength": 2000
+                              },
+                              "date": {
+                                "type": "string"
+                              },
+                              "time": {
+                                "type": "string"
+                              },
+                              "completed": {
+                                "type": "boolean"
+                              },
+                              "completedAt": {
+                                "type": "string"
+                              },
+                              "tags": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              },
+                              "group": {
+                                "type": "string",
+                                "maxLength": 40
+                              },
+                              "priority": {
+                                "type": "string",
+                                "enum": [
+                                  "",
+                                  "HIGH",
+                                  "MEDIUM",
+                                  "LOW"
+                                ]
+                              },
+                              "completedBy": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "tags": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "groups": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "maxLength": 40
+                          }
+                        },
+                        "groupIcons": {
+                          "type": "object",
+                          "additionalProperties": {
+                            "type": "string",
+                            "enum": [
+                              "CALENDAR",
+                              "BRIEFCASE",
+                              "HOME",
+                              "BOOK",
+                              "BAG",
+                              "PLANE",
+                              "HEALTH",
+                              "MUSIC",
+                              "SPORT",
+                              "NOTE"
+                            ]
+                          }
+                        },
+                        "format": {
+                          "type": "integer",
+                          "const": 2
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "revision"
+                      ],
+                      "properties": {
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "format": {
+                          "type": "integer",
+                          "const": 2
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "summary": "按版本保存待办快照",
+        "description": "revision 须与最新版本一致，否则返回 409 TODO_REVISION_CHANGED。新增层级含主任务最多三级。提交 groups（可以为空）时应用分组、优先级和批量完成来源。",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "cookieAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "X-Suiji-User",
+            "in": "header",
+            "schema": {
+              "type": "string"
+            },
+            "description": "本地缓存所属账号 ID，若与实际会话不一致返回 409 ACCOUNT_CHANGED。认证响应也返回此账号标识。"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "revision",
+                  "items",
+                  "tags"
+                ],
+                "properties": {
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "id",
+                        "title",
+                        "parentId",
+                        "notes",
+                        "date",
+                        "time",
+                        "completed",
+                        "completedAt",
+                        "tags"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "title": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 100
+                        },
+                        "parentId": {
+                          "type": "string"
+                        },
+                        "notes": {
+                          "type": "string",
+                          "maxLength": 2000
+                        },
+                        "date": {
+                          "type": "string"
+                        },
+                        "time": {
+                          "type": "string"
+                        },
+                        "completed": {
+                          "type": "boolean"
+                        },
+                        "completedAt": {
+                          "type": "string"
+                        },
+                        "tags": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "group": {
+                          "type": "string",
+                          "maxLength": 40
+                        },
+                        "priority": {
+                          "type": "string",
+                          "enum": [
+                            "",
+                            "HIGH",
+                            "MEDIUM",
+                            "LOW"
+                          ]
+                        },
+                        "completedBy": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "tags": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "groups": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "maxLength": 40
+                    }
+                  },
+                  "groupIcons": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string",
+                      "enum": [
+                        "CALENDAR",
+                        "BRIEFCASE",
+                        "HOME",
+                        "BOOK",
+                        "BAG",
+                        "PLANE",
+                        "HEALTH",
+                        "MUSIC",
+                        "SPORT",
+                        "NOTE"
+                      ]
+                    }
+                  },
+                  "format": {
+                    "type": "integer",
+                    "const": 2
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "revision"
+                  ],
+                  "properties": {
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "format": {
+                      "type": "integer",
+                      "const": 2
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/speech/transcribe": {
       "post": {
         "summary": "转写一段语音录音",

@@ -16,17 +16,21 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class LedgerRepository private constructor(private val context: Context) {
     private val vault = Vault(context)
     private val api = LedgerApi(vault)
+    private val todoStore = TodoStore(context)
     private val lock = Any()
     private val accountGate = Any()
     private val worker = Executors.newSingleThreadExecutor()
     private val requested = AtomicBoolean()
     private val changes = CopyOnWriteArrayList<() -> Unit>()
+    private val todoChanges = CopyOnWriteArrayList<(String) -> Unit>()
     private var book: LocalLedger? = null
     private var categoryIcons = JSONObject()
     private var needsLogin = false
 
     fun observe(action: () -> Unit) { changes.add(action) }
     fun stopObserving(action: () -> Unit) { changes.remove(action) }
+    fun observeTodos(action: (String) -> Unit) { todoChanges.add(action) }
+    fun stopObservingTodos(action: (String) -> Unit) { todoChanges.remove(action) }
     private fun notifyChange() { changes.forEach { it() } }
 
     fun restore(): Session? = synchronized(accountGate) {
@@ -331,6 +335,59 @@ internal class LedgerRepository private constructor(private val context: Context
 
     private fun sync(): Boolean {
         val current = synchronized(lock) { book.takeUnless { needsLogin } } ?: return false
+        val retryLedger = syncLedger(current)
+        if (synchronized(lock) { book !== current || needsLogin }) return retryLedger
+        val retryTodos = try {
+            syncTodos(current)
+        } catch (_: LoginRequired) {
+            synchronized(lock) { if (book === current) needsLogin = true }
+            notifyChange()
+            return false
+        } catch (error: ApiFailure) {
+            error.status != 404
+        } catch (_: Exception) {
+            true
+        }
+        return retryLedger || retryTodos
+    }
+
+    private fun syncTodos(current: LocalLedger): Boolean {
+        val user = current.owner.userId
+        repeat(3) {
+            if (synchronized(lock) { book !== current }) return false
+            val state = todoStore.readSyncState(user)
+            val parameters = buildMap {
+                put("format", "2")
+                state.revision?.let { put("since", it.toString()) }
+            }
+            val response = call(current, "GET", "/todos", parameters = parameters)
+            val revision = response.getLong("revision")
+            val extended = response.optInt("format") == 2
+            val base = if (extended) state.cloud else state.cloud.baseFields()
+            val local = if (extended) state.local else state.local.baseFields()
+            val cloud = if (response.has("items")) readTodoSnapshot(response) else {
+                check(state.revision == revision) { "待办同步版本不一致" }
+                if (local == base) return false
+                base
+            }
+            val merged = mergeTodos(base, local, cloud)
+            val updatedLocal = if (extended) merged else merged.withLocalDetails(state.local)
+            val savedRevision = if (merged == cloud) revision else {
+                try {
+                    call(current, "POST", "/todos", merged.todoBody(extended).put("revision", revision)).getLong("revision")
+                } catch (error: ApiFailure) {
+                    if (error.code != "TODO_REVISION_CHANGED") throw error
+                    return@repeat
+                }
+            }
+            if (synchronized(lock) { book !== current }) return false
+            if (todoStore.applyCloud(user, state.local, updatedLocal, savedRevision, merged)) todoChanges.forEach { it(user) }
+            return !extended && updatedLocal.baseFields() != merged
+        }
+        return true
+    }
+
+    private fun syncLedger(current: LocalLedger): Boolean {
         var changed = false
         return try {
             changed = pull(current)

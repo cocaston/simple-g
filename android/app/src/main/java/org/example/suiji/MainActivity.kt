@@ -124,6 +124,9 @@ class MainActivity : Activity() {
     private var syncState = LedgerRepository.SyncState()
     private var awaitingFirstSync = false
     private val ledgerObserver: () -> Unit = { runOnUiThread { if (started && account != null) refresh() } }
+    private val todoObserver: (String) -> Unit = { user -> runOnUiThread {
+        if (started && account?.userId == user) todoPage.refresh(user)
+    } }
     private val foregroundSync = object : Runnable {
         override fun run() {
             if (!started) return
@@ -133,6 +136,15 @@ class MainActivity : Activity() {
     }
     private var query = LedgerQuery(YearMonth.now())
     private var tab = Tab.LEDGER
+    private var lastHome = Tab.LEDGER
+    private val homeScroll = mutableMapOf<Tab, Int>()
+    private val todoPage by lazy {
+        TodoPage(this, executor, { showDialog(it) }, { if (tab.todos) render(keepScroll = true) },
+            { inDetails -> openTab(if (inDetails) Tab.TODO_DETAIL else Tab.TODO) }, ::message, repository::scheduleSync) {
+            if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_TODO_NOTIFICATIONS)
+        }
+    }
+    private val todoHomeRefresh = Runnable { if (started && tab == Tab.TODO) render(keepScroll = true) }
     private val subpageBack by lazy { OnBackInvokedCallback(::backFromTab) }
     private var period = "day"
     private var level = "parent"
@@ -152,6 +164,9 @@ class MainActivity : Activity() {
     private var openedDialog: Dialog? = null
     private lateinit var holdVoice: HoldVoice
     private var voiceMode = false
+    private var todoVoiceMode = false
+    private var todoVoice: Pair<String, LocalDate>? = null
+    private var pendingTodoDraft: TodoItem? = null
     private var voiceWork: VoiceWork? = null
     private var voicePlaceholder: View? = null
     private var deferredVoiceRender = false
@@ -160,9 +175,12 @@ class MainActivity : Activity() {
     private lateinit var root: LinearLayout
 
     private enum class Tab(val title: String) {
-        LEDGER("记录"), STATS("统计报表"), CATEGORY_STATS("分类分析"), CATEGORIES("分类管理"), ACCOUNT("个人资料"), SETTINGS("设置");
+        LEDGER("账单"), TODO("待办"), TODO_DETAIL("待办详情"), STATS("统计报表"), CATEGORY_STATS("分类分析"),
+        CATEGORIES("分类管理"), ACCOUNT("个人资料"), SETTINGS("设置");
 
-        val nested get() = this == SETTINGS || this == CATEGORY_STATS
+        val todos get() = this == TODO || this == TODO_DETAIL
+        val nested get() = this == SETTINGS || this == CATEGORY_STATS || todos
+        val home get() = this == LEDGER || this == TODO
     }
 
     private class VoiceWork(val user: String, val query: LedgerQuery, val releasedAt: ZonedDateTime) {
@@ -174,6 +192,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val REQUEST_MICROPHONE = 12
+        const val REQUEST_TODO_NOTIFICATIONS = 13
         const val DARK_THEME = "dark_theme"
         const val SERIF_FONT = "serif_font"
         const val FONT_FAMILY = "font_family"
@@ -208,6 +227,7 @@ class MainActivity : Activity() {
         renderAccountRestore()
         perform({ repository.restore() }, success = { restored ->
             account = restored
+            restored?.let { activateTodos(it.userId) }
             render()
             if (restored != null) {
                 refresh()
@@ -215,6 +235,25 @@ class MainActivity : Activity() {
                 checkAppUpdateAtLaunch()
             }
         }, failure = { renderAccountRestore(failed = true) })
+    }
+
+    private fun activateTodos(user: String) {
+        todoPage.enter(user, restoreReminders = true)
+        if (intent.action == OPEN_TODOS) {
+            intent.action = null
+            setCurrentTab(Tab.TODO)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == OPEN_TODOS && account != null) {
+            intent.action = null
+            openedDialog?.dismiss()
+            todoPage.clearDetails()
+            openTab(Tab.TODO)
+        }
     }
 
     private fun renderAccountRestore(failed: Boolean = false) {
@@ -233,8 +272,14 @@ class MainActivity : Activity() {
         super.onStart()
         started = true
         repository.observe(ledgerObserver)
+        repository.observeTodos(todoObserver)
         page.post(foregroundSync)
         if (account != null) refresh()
+        account?.userId?.let(todoPage::refresh)
+        if (tab.todos) {
+            render(keepScroll = true)
+            showRecognizedTodo()
+        }
         checkAppUpdateAtLaunch()
         attemptedModelNetwork = null
         maybeDownloadModel()
@@ -248,7 +293,9 @@ class MainActivity : Activity() {
     override fun onStop() {
         started = false
         repository.stopObserving(ledgerObserver)
+        repository.stopObservingTodos(todoObserver)
         page.removeCallbacks(foregroundSync)
+        page.removeCallbacks(todoHomeRefresh)
         centeredNotice?.let(page::removeView)
         centeredNotice = null
         if (holdVoice.isHolding) holdVoice.cancel()
@@ -263,6 +310,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         setCurrentTab(Tab.LEDGER)
+        todoPage.reset()
         holdVoice.cancel()
         holdVoice.releaseModel()
         speechWorker.shutdown()
@@ -407,6 +455,7 @@ class MainActivity : Activity() {
             clearPage()
             account = it
             loginMessage = ""
+            activateTodos(it.userId)
             render()
             refresh()
             repository.scheduleSync()
@@ -418,6 +467,10 @@ class MainActivity : Activity() {
         holdVoice.cancel()
         holdVoice.releaseModel()
         voiceMode = false
+        todoVoiceMode = false
+        todoVoice = null
+        pendingTodoDraft = null
+        todoPage.reset()
         voiceWork = null
         voicePlaceholder = null
         deferredVoiceRender = false
@@ -425,6 +478,7 @@ class MainActivity : Activity() {
         appUpdateAvailable = false
         autoCheckedUpdateFor = null
         query = LedgerQuery(YearMonth.now())
+        homeScroll.clear()
         setCurrentTab(Tab.LEDGER)
         statsKind = "expense"
         categoryKind = "expense"
@@ -460,11 +514,11 @@ class MainActivity : Activity() {
                 report = it.statistics
                 trendReport = it.trend
                 loadMessage = ""
-                render(keepScroll = true)
+                if (!tab.todos) render(keepScroll = true)
             } else refreshQueued = true
         }, failure = {
             loadMessage = explain(it)
-            render(keepScroll = true)
+            if (!tab.todos) render(keepScroll = true)
         })
     }
 
@@ -522,40 +576,50 @@ class MainActivity : Activity() {
         val offset = if (keepScroll) scroll?.scrollY ?: 0 else 0
         voicePlaceholder = null
         root.removeAllViews()
-        val home = tab == Tab.LEDGER
+        val home = tab.home
+        val todos = tab == Tab.TODO
         val titleRow = row().apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
         val lead = when (tab) {
-            Tab.LEDGER -> iconAction(LedgerIcon.MENU, "打开菜单", false) { openMenu(current) }
+            Tab.LEDGER, Tab.TODO -> iconAction(LedgerIcon.MENU, "打开菜单", false) { openMenu(current) }
+            Tab.TODO_DETAIL -> iconAction(LedgerIcon.BACK, "返回待办", false, action = ::backFromTab)
             Tab.SETTINGS -> iconAction(LedgerIcon.BACK, "返回侧栏", false, action = ::backFromTab)
             Tab.CATEGORY_STATS -> iconAction(LedgerIcon.BACK, "返回统计报表", false, action = ::backFromTab)
             else -> iconAction(LedgerIcon.BACK, "返回账目", false, action = ::backFromTab)
         }
         titleRow.addView(lead, LinearLayout.LayoutParams(dp(48), dp(48)))
-        val heading = label(tab.title, if (home) 27f else 25f, Palette.ink, true).asHeading()
         if (home) {
-            heading.setPadding(dp(1), 0, dp(1), dp(3))
-            heading.background = SketchUnderline(Palette.marker, dp(13).toFloat())
-            heading.isSelected = true
+            titleRow.addView(homeTabs(), LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
+        } else {
+            titleRow.addView(FrameLayout(this).apply {
+                addView(label(tab.title, 25f, Palette.ink, true).asHeading(),
+                    FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL))
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(12) })
         }
-        titleRow.addView(FrameLayout(this).apply {
-            addView(heading, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL))
-        }, LinearLayout.LayoutParams(0, -2, 1f).apply {
-            marginStart = dp(12)
-        })
-        if (home) {
+        if (tab == Tab.LEDGER) {
             titleRow.addView(iconAction(LedgerIcon.TAG, "分类管理", visibleLabel = false) { openTab(Tab.CATEGORIES) })
             titleRow.addView(iconAction(LedgerIcon.CHART, "统计", visibleLabel = false) { openTab(Tab.STATS) })
+        } else if (todos) {
+            titleRow.addView(iconAction(LedgerIcon.CHECKED, "已完成", visibleLabel = false) {
+                todoPage.browse(TodoPage.BrowseMode.COMPLETED)
+            })
+            titleRow.addView(iconAction(LedgerIcon.LIST, "全部待办", visibleLabel = false) {
+                todoPage.browse(TodoPage.BrowseMode.ALL)
+            })
+        } else if (tab == Tab.TODO_DETAIL) {
+            titleRow.addView(iconAction(LedgerIcon.TRASH, "删除待办", visibleLabel = false) { todoPage.deleteDetail() })
         } else if (tab == Tab.STATS || tab == Tab.CATEGORY_STATS || tab == Tab.CATEGORIES) {
             titleRow.addView(iconAction(LedgerIcon.SYNC, "刷新", false) { repository.scheduleSync(); refresh() })
         }
         root.addView(titleRow)
         val body = scrollContent(16)
-        if (tab != Tab.ACCOUNT && tab != Tab.SETTINGS && loadMessage.isNotBlank()) {
+        if (!tab.todos && tab != Tab.ACCOUNT && tab != Tab.SETTINGS && loadMessage.isNotBlank()) {
             body.addView(label(loadMessage, 13f, Palette.amber))
             body.space(8)
         }
         when (tab) {
             Tab.LEDGER -> renderLedger(body)
+            Tab.TODO -> todoPage.draw(body, current.userId, todoVoice != null)
+            Tab.TODO_DETAIL -> todoPage.drawDetails(body)
             Tab.STATS -> renderStats(body)
             Tab.CATEGORY_STATS -> renderCategoryStats(body)
             Tab.CATEGORIES -> renderProfile(body)
@@ -563,51 +627,93 @@ class MainActivity : Activity() {
             Tab.SETTINGS -> renderSettings(body)
         }
         if (offset > 0) scroll?.let { view -> view.post { view.scrollTo(0, offset) } }
+        if (tab.todos) todoPage.undoBar()?.let { notice ->
+            root.addView(notice, LinearLayout.LayoutParams(-1, -2).apply {
+                setMargins(dp(16), 0, dp(16), if (home) 0 else dp(12))
+            })
+        }
         if (home) {
             val footer = row().apply {
                 setBackgroundColor(Palette.background)
                 setPadding(dp(16), dp(8), dp(16), dp(12))
             }
-            val filtered = query.kind.isNotEmpty() || query.category.isNotEmpty() || query.search.isNotEmpty()
-            val search = if (filtered) "已筛选" else "搜索"
-            footer.addView(iconAction(LedgerIcon.SEARCH, search, visibleLabel = false) { filterDialog() }.apply {
+            val filtered = !todos && (query.kind.isNotEmpty() || query.category.isNotEmpty() || query.search.isNotEmpty())
+            val search = if (todos) "搜索待办" else if (filtered) "已筛选" else "搜索"
+            footer.addView(iconAction(LedgerIcon.SEARCH, search, visibleLabel = false) {
+                if (todos) todoPage.browse(TodoPage.BrowseMode.SEARCH) else filterDialog()
+            }.apply {
                 if (filtered) background = actionSurface(Palette.heroHighlight, 28)
             }, LinearLayout.LayoutParams(dp(52), dp(56)))
-            footer.addView(recordActions(), LinearLayout.LayoutParams(0, dp(56), 1f).apply { marginStart = dp(8) })
+            footer.addView(recordActions(todos), LinearLayout.LayoutParams(0, dp(56), 1f).apply { marginStart = dp(8) })
             root.addView(footer)
+        }
+        page.removeCallbacks(todoHomeRefresh)
+        if (todos && started) {
+            val now = ZonedDateTime.now()
+            val currentTime = now.toInstant()
+            val nextDay = now.toLocalDate().plusDays(1).atStartOfDay(now.zone).toInstant()
+            val nextRefresh = minOf(nextDay, todoPage.nextHomeExpiry(currentTime) ?: nextDay)
+            page.postDelayed(todoHomeRefresh, (nextRefresh.toEpochMilli() - currentTime.toEpochMilli()).coerceAtLeast(1L))
         }
     }
 
-    private fun recordActions() = row().apply {
-        val fill = if (voiceMode) 0xFF53402E.toInt() else Palette.primary
+    private fun homeTabs() = row().apply {
+        for (target in listOf(Tab.LEDGER, Tab.TODO)) {
+            val active = target == tab
+            addView(FrameLayout(context).apply {
+                minimumHeight = dp(48)
+                minimumWidth = dp(48)
+                setPadding(dp(2), 0, dp(4), 0)
+                background = actionSurface(Color.TRANSPARENT, 10)
+                addView(label(target.title, if (active) 25f else 18f, if (active) Palette.ink else Palette.muted, true).apply {
+                    setSingleLine()
+                    if (active) {
+                        setPadding(dp(1), 0, dp(1), dp(3))
+                        background = SketchUnderline(Palette.marker, dp(13).toFloat())
+                    }
+                }, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL))
+                isSelected = active
+                contentDescription = target.title
+                asButton { if (!active) openTab(target) }
+            }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
+        }
+    }
+
+    private fun recordActions(todos: Boolean) = row().apply {
+        val voice = if (todos) todoVoiceMode else voiceMode
+        val fill = if (voice) 0xFF53402E.toInt() else Palette.primary
         background = rectangle(fill, 24)
         setPadding(dp(3), 0, dp(4), 0)
         val record = row().apply {
             background = actionSurface(fill, 22, lightInk = true)
             setPadding(dp(6), 0, dp(4), 0)
-            val icon = if (voiceMode) LedgerIcon.VOICE else LedgerIcon.ADD
-            val labelText = if (voiceMode) "按住记录语音" else "记一笔"
-            addView(iconBadge(icon, Palette.onDark, if (voiceMode) 0xFF725636.toInt() else 0xFF50433A.toInt(), 21, 18),
+            val icon = if (voice) LedgerIcon.VOICE else LedgerIcon.ADD
+            val labelText = if (todos) {
+                if (voice) "按住说待办" else "新增待办"
+            } else if (voice) "按住记录语音" else "记一笔"
+            addView(iconBadge(icon, Palette.onDark, if (voice) 0xFF725636.toInt() else 0xFF50433A.toInt(), 21, 18),
                 LinearLayout.LayoutParams(dp(36), dp(36)))
             addView(label(labelText, 17f, Palette.onPrimary, true).apply { gravity = Gravity.CENTER },
                 LinearLayout.LayoutParams(0, -2, 1f))
             contentDescription = labelText
-            if (!voiceMode) asButton { entryDialog() }
-            else if (voiceWork == null) wireHoldToRecord(this)
+            if (!voice) asButton { if (todos) todoPage.edit() else entryDialog() }
+            else if (voiceWork == null && todoVoice == null) wireHoldToRecord(this)
             else {
                 isEnabled = false
                 alpha = .65f
             }
         }
         addView(record, LinearLayout.LayoutParams(0, -1, 1f))
-        val icon = if (voiceMode) LedgerIcon.KEYBOARD else LedgerIcon.VOICE
-        val title = if (voiceMode) "切换到手动记账" else "切换到语音记账"
+        val icon = if (voice) LedgerIcon.KEYBOARD else LedgerIcon.VOICE
+        val title = if (todos) {
+            if (voice) "切换到手动待办" else "切换到语音待办"
+        } else if (voice) "切换到手动记账" else "切换到语音记账"
         addView(iconAction(icon, title, visibleLabel = false) {
-            voiceMode = !voiceMode
+            if (todos) todoVoiceMode = !voice else voiceMode = !voice
             deferredVoiceRender = false
-            if (voiceMode) {
-                ensureSpeechModel()
-                prepareOfflineModel()
+            if (!voice) {
+                if (!todos || account?.userId?.let(::canUseOnlineSpeech) != true) ensureSpeechModel()
+                if (!todos) prepareOfflineModel()
             } else {
                 if (holdVoice.isHolding) holdVoice.cancel()
                 holdVoice.releaseModel()
@@ -620,8 +726,13 @@ class MainActivity : Activity() {
 
     private fun beginVoice(anchor: View): Boolean {
         val user = account?.userId ?: return false
-        if (!started || isFinishing || isDestroyed || !voiceMode ||
-            holdVoice.active || voiceWork != null || openedDialog?.isShowing == true) return false
+        val enabled = if (tab == Tab.TODO) todoVoiceMode else tab == Tab.LEDGER && voiceMode
+        if (!started || isFinishing || isDestroyed || !enabled ||
+            holdVoice.active || voiceWork != null || todoVoice != null || openedDialog?.isShowing == true) return false
+        if (tab == Tab.TODO && !todoPage.ready) {
+            message("待办尚未加载")
+            return false
+        }
         val online = canUseOnlineSpeech(user)
         if (!online && !ensureSpeechModel()) return false
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -671,16 +782,27 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode == REQUEST_TODO_NOTIFICATIONS) {
+            if (results.isNotEmpty() && results.first() != PackageManager.PERMISSION_GRANTED) message("允许通知后才能收到待办提醒")
+            return
+        }
         if (requestCode != REQUEST_MICROPHONE) return
         if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            if (voiceMode) message("按住「按住记录语音」开始录音")
+            if (tab == Tab.TODO && todoVoiceMode) message("按住「按住说待办」开始录音")
+            else if (voiceMode) message("按住「按住记录语音」开始录音")
         } else if (results.isNotEmpty()) {
-            message("允许麦克风权限后即可语音记账，也可以用手动录入")
+            message("允许麦克风权限后即可语音录入，也可以手动添加")
         }
     }
 
     private fun startVoiceRecognition() {
         val current = account ?: return
+        if (tab == Tab.TODO) {
+            todoVoice = current.userId to LocalDate.now()
+            deferredVoiceRender = false
+            render(keepScroll = true)
+            return
+        }
         val work = VoiceWork(current.userId, query, ZonedDateTime.now())
         voiceWork = work
         deferredVoiceRender = false
@@ -692,6 +814,23 @@ class MainActivity : Activity() {
     }
 
     private fun finishVoiceRecognition(result: Result<String>) {
+        todoVoice?.let { (user, today) ->
+            todoVoice = null
+            if (isFinishing || isDestroyed || account?.userId != user) return
+            if (tab.home) render(keepScroll = true)
+            if (result.exceptionOrNull() is OnlineSpeechUnavailable) {
+                if (started) centeredMessage("在线语音识别暂不可用，请检查网络或下载离线语音模型")
+                return
+            }
+            val draft = todoFromSpeech(result.getOrDefault(""), today)
+            if (draft == null) {
+                if (started) centeredMessage("啊哦，什么也没听到。")
+                return
+            }
+            pendingTodoDraft = draft
+            showRecognizedTodo()
+            return
+        }
         val work = voiceWork ?: return
         if (isFinishing || isDestroyed || account?.userId != work.user) return
         if (result.exceptionOrNull() is OnlineSpeechUnavailable) {
@@ -717,6 +856,13 @@ class MainActivity : Activity() {
             val enhanced = runCatching { ledgerModel.supplement(draft, snapshot, choices) }.getOrDefault(draft)
             runOnUiThread { acceptVoiceDraft(work, enhanced, snapshot) }
         }
+    }
+
+    private fun showRecognizedTodo() {
+        if (!started || isFinishing || isDestroyed || tab != Tab.TODO || openedDialog?.isShowing == true) return
+        val draft = pendingTodoDraft ?: return
+        pendingTodoDraft = null
+        todoPage.edit(draft = draft)
     }
 
     private fun acceptVoiceDraft(work: VoiceWork, draft: VoiceDraft, snapshot: List<Category>) {
@@ -962,12 +1108,16 @@ class MainActivity : Activity() {
     }
 
     private fun backFromTab() {
+        if (tab == Tab.TODO_DETAIL) {
+            todoPage.backFromDetail()
+            return
+        }
         if (tab == Tab.CATEGORY_STATS) {
             openTab(Tab.STATS)
             return
         }
         val returnToMenu = tab == Tab.SETTINGS
-        openTab(Tab.LEDGER)
+        openTab(if (tab == Tab.TODO) Tab.LEDGER else lastHome)
         if (returnToMenu) account?.let(::openMenu)
     }
 
@@ -980,13 +1130,19 @@ class MainActivity : Activity() {
             }
         }
         tab = next
+        if (next.home) lastHome = next
     }
 
     private fun openTab(next: Tab) {
         if (holdVoice.isHolding) holdVoice.cancel()
         deferredVoiceRender = false
+        if (tab.home) homeScroll[tab] = scroll?.scrollY ?: 0
         setCurrentTab(next)
         render()
+        homeScroll[next]?.takeIf { it > 0 }?.let { offset ->
+            scroll?.let { view -> view.post { view.scrollTo(0, offset) } }
+        }
+        if (next == Tab.TODO) page.post(::showRecognizedTodo)
         if ((next == Tab.STATS || next == Tab.CATEGORY_STATS) && report == null) refresh()
         if (next == Tab.ACCOUNT && account != null) {
             executor.execute {
@@ -1352,6 +1508,7 @@ class MainActivity : Activity() {
         dialog.setOnDismissListener {
             if (openedDialog === dialog) openedDialog = null
             onDismiss()
+            if (pendingTodoDraft != null) page.post(::showRecognizedTodo)
         }
         dialog.show()
     }
@@ -1916,6 +2073,7 @@ class MainActivity : Activity() {
 
     private fun showSignedOut(status: String) {
         openedDialog?.dismiss()
+        account?.userId?.let(todoPage::signedOut)
         account = null
         clearPage()
         loginMessage = status

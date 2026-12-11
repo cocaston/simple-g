@@ -9,8 +9,20 @@ import org.json.JSONObject
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.math.RoundingMode
+import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.YearMonth
+
+internal fun monthWeeks(month: YearMonth, startOfWeek: DayOfWeek): List<List<LocalDate?>> {
+    val offset = (month.atDay(1).dayOfWeek.value - startOfWeek.value + 7) % 7
+    val days = month.lengthOfMonth()
+    return List((offset + days + 6) / 7) { week ->
+        List(7) { weekday ->
+            val day = week * 7 + weekday - offset + 1
+            if (day in 1..days) month.atDay(day) else null
+        }
+    }
+}
 
 internal fun Context.monthCalendar(
     month: YearMonth,
@@ -27,15 +39,11 @@ internal fun Context.monthCalendar(
                 LinearLayout.LayoutParams(0, dp(28), 1f))
         }
     })
-    val offset = month.atDay(1).dayOfWeek.value % 7
-    val dates = month.lengthOfMonth()
     val today = LocalDate.now()
-    repeat((offset + dates + 6) / 7) { week ->
+    monthWeeks(month, DayOfWeek.SUNDAY).forEach { week ->
         val days = row()
-        repeat(7) { weekday ->
-            val number = week * 7 + weekday - offset + 1
-            val cell = if (number in 1..dates) {
-                val day = month.atDay(number)
+        week.forEach { day ->
+            val cell = if (day != null) {
                 calendarDay(day, day == today, day == selected, totals[day.toString()]) {
                     onSelect(if (day == selected) null else day)
                 }

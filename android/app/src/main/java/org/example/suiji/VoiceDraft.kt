@@ -477,7 +477,7 @@ internal object VoiceDraftParser {
         return "$whole.$fraction".toBigDecimalOrNull()
     }
 
-    private fun integer(value: String): Long? {
+    internal fun integer(value: String): Long? {
         val decimal = value.map { digit(it) }
         if (decimal.all { it != null }) return decimal.joinToString("").toLongOrNull()
         if (Regex("[百千万亿][一二两三四五六七八九]$").containsMatchIn(value)) return null

@@ -3,6 +3,7 @@ import {digest} from './auth.mjs';import {authService} from './api-auth.mjs';imp
 import {accountAdmin} from './account-admin.mjs';
 import {appUpdates} from './app-updates.mjs';
 import {speechTranscriber} from './speech.mjs';
+import {readTodos,saveTodos,TODO_MAX_BYTES} from './todos.mjs';
  async function body(req,max=10*1024*1024){if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))throw problem('JSON_REQUIRED','请使用 application/json',415);if(Number(req.headers['content-length'])>max)throw problem('PAYLOAD_TOO_LARGE','请求超过大小限制',413);let size=0,chunks=[];for await(const c of req){size+=c.length;if(size>max)throw problem('PAYLOAD_TOO_LARGE','请求超过大小限制',413);chunks.push(c);}let value;try{value=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw problem('INVALID_JSON','JSON 格式不正确');}if(!value||typeof value!=='object'||Array.isArray(value))throw problem('INVALID_JSON','请求内容须为对象');return value;}
 export function apiV1(options){const {db,now}=options,auth=authService(options);
  const admin=accountAdmin(db,auth);
@@ -31,6 +32,8 @@ export function apiV1(options){const {db,now}=options,auth=authService(options);
  }
  if(p==='/auth/profile'&&method==='POST')return send(res,200,auth.changeProfile(s,await body(req,1024)));
  if(p==='/auth/password'&&method==='POST')return send(res,200,await auth.password(req,res,s,await body(req,2048)));
+ if(p==='/todos'&&method==='GET')return send(res,200,readTodos(db,user,url.searchParams.get('since'),url.searchParams.get('format')));
+ if(p==='/todos'&&method==='POST')return send(res,200,saveTodos(db,user,await body(req,TODO_MAX_BYTES),()=>auth.assertSession(s)));
  if(p==='/auth/sessions'&&method==='GET')return send(res,200,{items:db.prepare('SELECT id,device,mode,last_seen,created_at FROM api_sessions WHERE user_id=? AND revoked=0 AND refresh_expires>? ORDER BY created_at DESC').all(user,now()).map(r=>({id:r.id,device:r.device,mode:r.mode,lastSeen:r.last_seen,createdAt:r.created_at,current:r.id===s.id}))});
  const sessionMatch=p.match(/^\/auth\/sessions\/([^/]+)$/);if(sessionMatch&&method==='DELETE'){db.exec('BEGIN IMMEDIATE');try{auth.assertSession(s);const result=db.prepare('UPDATE api_sessions SET revoked=1 WHERE id=? AND user_id=?').run(sessionMatch[1],user);if(!result.changes)throw problem('NOT_FOUND','会话不存在',404);db.exec('COMMIT');}catch(error){db.exec('ROLLBACK');throw error;}return send(res,200,{ok:true});}
  if(p==='/snapshot'&&method==='GET')return send(res,200,snapshot(db,user,url.searchParams));

@@ -13,7 +13,8 @@ import android.widget.LinearLayout
 internal enum class LedgerIcon {
     MENU, BACK, CLOSE, TRASH, DOWN, RIGHT, ADD, SEARCH, CHART, CALENDAR, BOOK, SYNC, TAG, SETTINGS, SUN, MOON, PERSON, COPY,
     FOOD, COFFEE, BAG, BUS, HOME, MUSIC, HEALTH, WALLET, SWAP, MORE, NOTE, ERASE,
-    GIFT, PLANE, SHIRT, PHONE, PET, SPORT, LIGHTNING, CYCLE, FLOWER, CAMERA, BRIEFCASE, COIN, VOICE, KEYBOARD
+    GIFT, PLANE, SHIRT, PHONE, PET, SPORT, LIGHTNING, CYCLE, FLOWER, CAMERA, BRIEFCASE, COIN, VOICE, KEYBOARD,
+    LIST, CLOCK, PENCIL, CHECKBOX, CHECKED, LEFT, CHECK, BELL, BELL_OFF, CALENDAR_OFF, FLAG, HISTORY,
 }
 
 internal val categoryIconLibrary = linkedMapOf(
@@ -121,11 +122,42 @@ internal class IconView(context: Context, private val icon: LedgerIcon, color: I
                 path(5, 6, 6, 21, 18, 21, 19, 6); path(10, 10, 10, 17); path(14, 10, 14, 17)
             }
             LedgerIcon.DOWN -> path(6, 9, 12, 15, 18, 9)
+            LedgerIcon.LEFT -> path(15, 6, 9, 12, 15, 18)
             LedgerIcon.RIGHT -> path(9, 6, 15, 12, 9, 18)
             LedgerIcon.ADD -> { path(5, 12, 19, 12); path(12, 5, 12, 19) }
             LedgerIcon.SEARCH -> { circle(10, 10, 6f); path(15, 15, 21, 21) }
             LedgerIcon.CHART -> { path(4, 4, 4, 20, 21, 20); path(8, 16, 8, 12); path(13, 16, 13, 9); path(18, 16, 18, 5) }
-            LedgerIcon.CALENDAR -> { box(4, 5, 20, 21); path(4, 10, 20, 10); path(8, 3, 8, 7); path(16, 3, 16, 7); path(8, 15, 11, 15) }
+            LedgerIcon.CALENDAR, LedgerIcon.CALENDAR_OFF -> {
+                box(4, 5, 20, 21); path(4, 10, 20, 10); path(8, 3, 8, 7); path(16, 3, 16, 7)
+                if (icon == LedgerIcon.CALENDAR) path(8, 15, 11, 15) else {
+                    path(10, 13, 14, 17); path(14, 13, 10, 17)
+                }
+            }
+            LedgerIcon.LIST -> { for (y in listOf(6, 12, 18)) { circle(4, y, .6f); path(9, y, 20, y) } }
+            LedgerIcon.FLAG -> { path(5, 21, 5, 4, 18, 4, 16, 8, 18, 12, 5, 12) }
+            LedgerIcon.CLOCK -> { circle(12, 12, 9f); path(12, 6, 12, 12, 16, 12) }
+            LedgerIcon.HISTORY -> {
+                canvas.drawArc(4f, 4f, 20f, 20f, 220f, 302f, false, paint)
+                path(4, 4, 4, 9, 9, 9); path(12, 7, 12, 12, 15, 14)
+            }
+            LedgerIcon.BELL, LedgerIcon.BELL_OFF -> {
+                canvas.drawPath(Path().apply {
+                    moveTo(4f, 17f)
+                    quadTo(6f, 14f, 6f, 12f)
+                    lineTo(6f, 9f)
+                    cubicTo(6f, 1f, 18f, 1f, 18f, 9f)
+                    lineTo(18f, 12f)
+                    quadTo(18f, 14f, 20f, 17f)
+                    close()
+                    moveTo(10f, 20f)
+                    quadTo(12f, 23f, 14f, 20f)
+                }, paint)
+                if (icon == LedgerIcon.BELL_OFF) path(3, 3, 21, 21)
+            }
+            LedgerIcon.PENCIL -> { path(4, 20, 5, 15, 16, 4, 20, 8, 9, 19, 4, 20); path(14, 6, 18, 10) }
+            LedgerIcon.CHECKBOX -> box(3, 3, 21, 21, 4f)
+            LedgerIcon.CHECKED -> { box(3, 3, 21, 21, 4f); path(7, 12, 10, 15, 17, 8) }
+            LedgerIcon.CHECK -> path(5, 12, 10, 17, 19, 7)
             LedgerIcon.BOOK -> { box(5, 3, 20, 21); path(8, 3, 8, 21); path(11, 8, 17, 8); path(11, 12, 16, 12); path(11, 16, 17, 16) }
             LedgerIcon.SYNC -> { path(3, 9, 7, 5, 16, 5, 20, 9); path(20, 4, 20, 9, 15, 9); path(21, 15, 17, 19, 8, 19, 4, 15); path(4, 20, 4, 15, 9, 15) }
             LedgerIcon.TAG -> { path(3, 4, 12, 4, 21, 13, 13, 21, 3, 11, 3, 4); circle(8, 8, .7f) }

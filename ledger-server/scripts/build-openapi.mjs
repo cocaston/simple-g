@@ -16,6 +16,21 @@ add('/auth/refresh','post','旋转刷新凭证',{publicRoute:true,body:{type:'ob
 add('/auth/me','get','当前账号及会话',{result:ref('Auth')});add('/auth/logout','post','退出当前或全部设备',{body:{type:'object',properties:{allSessions:{type:'boolean',default:false}}}});add('/auth/password','post','修改密码并撤销全部会话',{body:{type:'object',required:['currentPassword','newPassword'],properties:{currentPassword:{type:'string',format:'password'},newPassword:{type:'string',minLength:12,maxLength:128,format:'password'}}}});add('/auth/sessions','get','列出登录设备');add('/auth/sessions/{id}','delete','撤销指定设备会话',{parameters:[idParameter]});
 paths['/auth/password'].post.responses[503]=loginRetry('密码校验队列已满或排队超时。');
 add('/auth/profile','post','修改当前账号的资料用户名',{body:{type:'object',required:['displayName'],properties:{displayName:{type:'string',minLength:1,maxLength:40}}},result:ref('Auth'),parameters:[accountParameter],description:'资料用户名可重复。账号继续由 userId 唯一标识，登录名不变。'});
+const todoRevision={type:'integer',minimum:0};
+const todoFields={id:{type:'string'},title:{type:'string',minLength:1,maxLength:100},parentId:{type:'string'},notes:{type:'string',maxLength:2000},
+ date:{type:'string'},time:{type:'string'},completed:{type:'boolean'},completedAt:{type:'string'},tags:{type:'array',items:{type:'string'}}};
+const todoDetails={group:{type:'string',maxLength:40},priority:{type:'string',enum:['','HIGH','MEDIUM','LOW']},completedBy:{type:'string'}};
+const todoBook={type:'object',required:['revision','items','tags'],properties:{revision:todoRevision,
+ items:{type:'array',items:{type:'object',required:Object.keys(todoFields),properties:{...todoFields,...todoDetails}}},
+ tags:{type:'array',items:{type:'string'}},groups:{type:'array',items:{type:'string',maxLength:40}},
+ groupIcons:{type:'object',additionalProperties:{type:'string',enum:['CALENDAR','BRIEFCASE','HOME','BOOK','BAG','PLANE','HEALTH','MUSIC','SPORT','NOTE']}},
+ format:{type:'integer',const:2}}};
+const todoCheckpoint={type:'object',required:['revision'],properties:{revision:todoRevision,format:{type:'integer',const:2}}};
+add('/todos','get','读取当前账号的待办、标签和分组',{parameters:[{name:'since',in:'query',schema:todoRevision},
+ {name:'format',in:'query',schema:{type:'integer',const:2}}],
+ result:{anyOf:[todoBook,todoCheckpoint]},description:'返回待办快照。since 与当前版本一致时省略快照。请求 format=2 时回传 format=2。'});
+add('/todos','post','按版本保存待办快照',{body:todoBook,result:todoCheckpoint,
+ description:'revision 须与最新版本一致，否则返回 409 TODO_REVISION_CHANGED。新增层级含主任务最多三级。提交 groups（可以为空）时应用分组、优先级和批量完成来源。'});
 add('/speech/transcribe','post','转写一段语音录音',{
  result:{type:'object',required:['text'],properties:{text:{type:'string',maxLength:500}}},
  description:'须登录。随记服务器将录音送到 DeepSeek 并返回文字，录音不落盘。服务端配置密钥后可用。',

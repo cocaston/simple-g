@@ -9,17 +9,19 @@ import javax.net.ssl.HttpsURLConnection
 
 internal class ApiFailure(val status: Int, val code: String, message: String, val details: JSONObject? = null) : Exception(message)
 internal class LoginRequired(message: String) : Exception(message)
+private const val LOCAL_SESSION_FILE = "session.bin"
+private val localSessionLock = Any()
+internal fun readLocalSession(vault: Vault): JSONObject? = synchronized(localSessionLock) { vault.read(LOCAL_SESSION_FILE) }
 
 /** Called on the repository's single background executor. */
 internal class LedgerApi(private val vault: Vault, server: String = BuildConfig.SERVER_URL) {
     private val base = server.trimEnd('/') + "/api/v1"
-    private val loginFile = "session.bin"
     @get:Synchronized var session: Session? = null
         private set
 
     @Synchronized fun restore(): Session? {
         session?.let { return it }
-        session = vault.read(loginFile)?.let(Session::read)
+        session = readLocalSession(vault)?.let(Session::read)
         return session
     }
 
@@ -32,13 +34,13 @@ internal class LedgerApi(private val vault: Vault, server: String = BuildConfig.
     }
 
     private fun save(updated: Session) {
-        vault.write(loginFile, updated.body())
+        synchronized(localSessionLock) { vault.write(LOCAL_SESSION_FILE, updated.body()) }
         session = updated
     }
 
     private fun clear() {
         session = null
-        vault.delete(loginFile)
+        synchronized(localSessionLock) { vault.delete(LOCAL_SESSION_FILE) }
     }
 
     @Synchronized fun logout(): Boolean {
