@@ -124,7 +124,8 @@ internal object VoiceDraftParser {
     )
     private val noteAmountSuffix = Regex("^(?:左右|整|吧)")
     private val publicTransport = listOf("公交", "公交车", "地铁", "高铁", "动车", "火车")
-    private val healthActivities = listOf("看病", "挂号", "买药", "保险", "保费", "医保")
+    private val healthInsurance = listOf("重疾险", "重大疾病险")
+    private val healthActivities = listOf("看病", "挂号", "买药", "保险", "保费", "医保") + healthInsurance
     private val transitStations = Regex("(?:公交车?|地铁|高铁|动车|火车)站")
     private val telecomCharges = Regex("话费|流量(?:费|包)|通信费|通话费|充值卡|电话卡")
     private val aliases = mapOf(
@@ -134,7 +135,7 @@ internal object VoiceDraftParser {
         "grocery" to listOf("日用品", "纸巾", "洗衣液"), "clothes" to listOf("衣服", "鞋子"),
         "digital" to listOf("数码配件", "手机", "平板电脑", "笔记本电脑", "相机", "耳机", "iPhone", "iPad", "MacBook", "AirPods", "Galaxy", "Pixel"),
         "house" to listOf("房租", "水费", "电费"), "fun" to listOf("电影", "娱乐"),
-        "health" to healthActivities, "salary" to listOf("工资", "薪水"),
+        "health" to healthActivities, "health-insurance" to healthInsurance, "salary" to listOf("工资", "薪水"),
         "bonus" to listOf("奖金", "年终奖"), "parttime" to listOf("兼职", "稿费"),
     )
     private val parentAliases = mapOf(
@@ -349,6 +350,7 @@ internal object VoiceDraftParser {
             category.parentName == "交通" && exact == "公共交通" -> "bus"
             category.parentName == "交通" && exact == "打车" -> "taxi"
             category.parentName == "购物" && exact == "数码" -> "digital"
+            category.parentName == "医疗健康" && exact == "保险" -> "health-insurance"
             exact == "医疗健康" -> "health"
             else -> category.id
         }
@@ -378,7 +380,12 @@ internal object VoiceDraftParser {
         val exactLeaves = exact.filter { it.first.childName.isNotEmpty() }
         val candidates = exactLeaves.ifEmpty { exact }
         val best = candidates.maxOfOrNull { it.second }
-        val matched = candidates.singleOrNull { it.second == best }?.first
+        val bestMatches = candidates.filter { it.second == best }
+        val matched = bestMatches.singleOrNull()?.first ?: bestMatches.singleOrNull { (category, length) ->
+            val label = category.childName.ifBlank { category.name }
+            label.length == length && text.contains(label, ignoreCase = true) &&
+                bestMatches.all { it.first.parentName == category.parentName }
+        }?.first
         if (matched != null && matched.childName.isNotBlank()) return matched to null
 
         val parents = eligible.map(Category::parentName).distinct().filter(::isSpecificParent)

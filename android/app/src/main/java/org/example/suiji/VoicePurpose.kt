@@ -4,6 +4,11 @@ private data class VoicePurpose(val labels: Set<String>, val categoryTerms: Set<
 
 private val petPurpose = VoicePurpose(setOf("宠物"), setOf("宠物", "养宠", "猫粮", "狗粮"),
     setOf("猫粮", "狗粮", "宠物", "绝育", "猫咪", "小狗"))
+private val medicalPurpose = VoicePurpose(setOf("医疗"), setOf("医疗", "看病", "医药"),
+    setOf("挂号费", "医药费", "药品", "体检", "诊疗费"))
+private val healthCoverage = Regex("(?:重疾|重大疾病|医疗|防癌|大病|住院)(?:补充)?(?:保险|险|保障)")
+private val coverageNames = setOf("保险", "保单", "保障", "保费")
+
 private val expensePurposes = listOf(
     VoicePurpose(setOf("食物", "食品"), setOf("餐饮", "食材", "生鲜", "食品", "正餐", "蔬果", "外卖"),
         setOf("菜", "蔬菜", "生鲜", "食材", "果蔬", "水果", "鱼", "肉", "米", "番茄", "土豆", "面包", "牛奶", "外卖", "餐费")),
@@ -15,7 +20,7 @@ private val expensePurposes = listOf(
         setOf("电动车", "共享单车", "车费", "车票", "公交", "地铁", "出租车", "网约车", "停车费")),
     VoicePurpose(setOf("住房"), setOf("住房", "居住", "房租", "水电"), setOf("房租", "租金", "物业费", "水费", "电费", "燃气费")),
     VoicePurpose(setOf("娱乐"), setOf("娱乐", "文娱", "游戏"), setOf("电影", "游戏", "演出", "展览")),
-    VoicePurpose(setOf("医疗"), setOf("医疗", "看病", "医药"), setOf("挂号费", "医药费", "药品", "体检", "诊疗费")),
+    medicalPurpose,
     petPurpose,
     VoicePurpose(setOf("公益"), setOf("公益", "捐赠", "捐款"), setOf("捐款", "捐赠", "善款")),
 )
@@ -80,12 +85,15 @@ internal suspend fun VoiceDraft.withSemanticParent(categories: List<Category>,
     val broadLabelConfirmed = statedItem != null && resolverTerms.any { term ->
         if (term.length == 1) statedItem == term else statedItem.endsWith(term)
     }
-    if (!grounded && !sharedObject && !broadLabelConfirmed) return this
+    val healthCoverageConfirmed = purpose == medicalPurpose && "宠物" !in mentioned && healthCoverage.containsMatchIn(mentioned) &&
+        (proposed in coverageNames || (grounded && healthCoverage.containsMatchIn(proposed)))
+    val verifiedPurpose = sharedObject || broadLabelConfirmed || healthCoverageConfirmed
+    if (!grounded && !verifiedPurpose) return this
 
     val exact = if (grounded) possible.filter { group ->
         noteMeaning(group.name) == proposed || group.children.any { noteMeaning(it.childName) == proposed }
     } else emptyList()
     val parent = if (exact.isNotEmpty()) exact.singleOrNull()?.name
-        else if (sharedObject || broadLabelConfirmed) possible.singleOrNull()?.name else null
+        else if (verifiedPurpose) possible.singleOrNull()?.name else null
     return parent?.let { withCategoryFallback(categories, it) } ?: this
 }

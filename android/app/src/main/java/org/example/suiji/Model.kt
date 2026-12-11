@@ -119,6 +119,7 @@ internal data class Pending(
 internal data class Session(
     val userId: String, val username: String, val access: String, val refresh: String,
     val role: String, val displayName: String? = null, val accountNumber: String? = null,
+    val expiresAt: Long = 0,
 ) {
     val profileName: String get() = displayName ?: username
 
@@ -126,6 +127,7 @@ internal data class Session(
         "refreshToken" to refresh, "role" to role).apply {
         displayName?.let { put("displayName", it) }
         accountNumber?.let { put("accountNumber", it) }
+        put("expiresAt", expiresAt)
     }
 
     companion object {
@@ -133,7 +135,7 @@ internal data class Session(
             if (data.optBoolean("demo")) throw LoginRequired("请使用正式账号登录")
             return Session(data.getString("userId"), data.getString("username"),
                 data.getString("accessToken"), data.getString("refreshToken"),
-                data.optString("role", "user"), readDisplayName(data), readAccountNumber(data))
+                data.optString("role", "user"), readDisplayName(data), readAccountNumber(data), data.optLong("expiresAt"))
         }
 
         fun readDisplayName(data: JSONObject) = (data.opt("displayName") as? String)?.takeIf(String::isNotBlank)

@@ -16,6 +16,15 @@ add('/auth/refresh','post','旋转刷新凭证',{publicRoute:true,body:{type:'ob
 add('/auth/me','get','当前账号及会话',{result:ref('Auth')});add('/auth/logout','post','退出当前或全部设备',{body:{type:'object',properties:{allSessions:{type:'boolean',default:false}}}});add('/auth/password','post','修改密码并撤销全部会话',{body:{type:'object',required:['currentPassword','newPassword'],properties:{currentPassword:{type:'string',format:'password'},newPassword:{type:'string',minLength:12,maxLength:128,format:'password'}}}});add('/auth/sessions','get','列出登录设备');add('/auth/sessions/{id}','delete','撤销指定设备会话',{parameters:[idParameter]});
 paths['/auth/password'].post.responses[503]=loginRetry('密码校验队列已满或排队超时。');
 add('/auth/profile','post','修改当前账号的资料用户名',{body:{type:'object',required:['displayName'],properties:{displayName:{type:'string',minLength:1,maxLength:40}}},result:ref('Auth'),parameters:[accountParameter],description:'资料用户名可重复。账号继续由 userId 唯一标识，登录名不变。'});
+add('/speech/transcribe','post','转写一段语音录音',{
+ result:{type:'object',required:['text'],properties:{text:{type:'string',maxLength:500}}},
+ description:'须登录。随记服务器将录音送到 DeepSeek 并返回文字，录音不落盘。服务端配置密钥后可用。',
+});
+const transcribe=paths['/speech/transcribe'].post;
+transcribe.requestBody={required:true,content:{'audio/wav':{schema:{
+ type:'string',format:'binary',description:'16 kHz、单声道、16 位 PCM WAV，最多 60 秒（1,920,044 字节含文件头）。',
+}}}};
+for(const status of [413,415,502,503])transcribe.responses[status]={$ref:'#/components/responses/Error'};
 const managedUser={type:'object',properties:{user:ref('ManagedUser')}};
 add('/admin/users','get','管理员查看账号列表',{
  parameters:[{name:'after',in:'query',schema:{type:'string'}},{name:'limit',in:'query',schema:{type:'integer',minimum:1,maximum:100}},

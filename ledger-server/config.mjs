@@ -45,6 +45,7 @@ export const config = {
   get corsOrigins() { return list('CORS_ORIGINS'); },
   get trustedProxies() { return list('TRUSTED_PROXIES'); },
   get updatePublicKey() { return setting('ANDROID_UPDATE_PUBLIC_KEY').trim(); },
+  get deepSeekApiKey() { return setting('DEEPSEEK_API_KEY').trim(); },
   get retentionDays() { return integer('LEDGER_HISTORY_DAYS', 1, 3650); },
   get databasePath() {
     const value = setting('DB_PATH');

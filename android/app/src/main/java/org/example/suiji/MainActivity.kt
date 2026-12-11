@@ -43,6 +43,7 @@ import android.widget.LinearLayout
 import android.widget.NumberPicker
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
@@ -195,7 +196,8 @@ class MainActivity : Activity() {
             insets
         }
         page = FrameLayout(this).apply { addView(root, FrameLayout.LayoutParams(-1, -1)) }
-        holdVoice = HoldVoice(this, page, speechWorker, speechModel::openRecognizer, ::startVoiceRecognition, ::finishVoiceRecognition)
+        holdVoice = HoldVoice(this, page, speechWorker, speechModel::openRecognizer, { speechModel.installed },
+            ::startVoiceRecognition, ::finishVoiceRecognition)
         setContentView(page)
         updateWindowAppearance()
         restoreAccount()
@@ -617,14 +619,21 @@ class MainActivity : Activity() {
     }
 
     private fun beginVoice(anchor: View): Boolean {
-        if (!started || isFinishing || isDestroyed || account == null || !voiceMode ||
+        val user = account?.userId ?: return false
+        if (!started || isFinishing || isDestroyed || !voiceMode ||
             holdVoice.active || voiceWork != null || openedDialog?.isShowing == true) return false
-        if (!ensureSpeechModel()) return false
+        val online = canUseOnlineSpeech(user)
+        if (!online && !ensureSpeechModel()) return false
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_MICROPHONE)
             return false
         }
-        return holdVoice.begin(anchor)
+        val transcribeOnline: ((ShortArray, () -> Boolean) -> String?)? = if (online) {
+            { audio, notCancelled ->
+                repository.transcribeVoice(audio, user) { notCancelled() && canUseOnlineSpeech(user) }
+            }
+        } else null
+        return holdVoice.begin(anchor, transcribeOnline)
     }
 
     @Suppress("ClickableViewAccessibility")
@@ -685,6 +694,10 @@ class MainActivity : Activity() {
     private fun finishVoiceRecognition(result: Result<String>) {
         val work = voiceWork ?: return
         if (isFinishing || isDestroyed || account?.userId != work.user) return
+        if (result.exceptionOrNull() is OnlineSpeechUnavailable) {
+            discardVoice(work, "在线语音识别暂不可用，请检查网络或下载离线语音模型")
+            return
+        }
         val text = result.getOrDefault("")
         if (text.isBlank()) {
             discardVoice(work, "啊哦，什么也没听到。")
@@ -1152,6 +1165,11 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun onlineSpeechPreference(user: String) = "online_speech_$user"
+
+    private fun canUseOnlineSpeech(user: String) =
+        appPreferences.getBoolean(onlineSpeechPreference(user), false) && speechModel.network(unmetered = false) != null
+
     private fun renderSettings(body: LinearLayout) {
         body.addView(column().apply {
             background = rectangle(Palette.paper, 18)
@@ -1179,6 +1197,31 @@ class MainActivity : Activity() {
                 setAppearance(LARGE_TEXT, index == 1)
             })
         })
+        account?.let { current ->
+            val key = onlineSpeechPreference(current.userId)
+            body.space(12)
+            body.addView(column().apply {
+                background = rectangle(Palette.paper, 18)
+                setPadding(dp(16), dp(8), dp(16), dp(12))
+                addView(Switch(this@MainActivity).apply {
+                    text = "在线语音识别"
+                    setTextColor(Palette.ink)
+                    minimumHeight = dp(48)
+                    isChecked = appPreferences.getBoolean(key, false)
+                    setOnCheckedChangeListener { _, checked -> appPreferences.edit().putBoolean(key, checked).apply() }
+                })
+                addView(label("开启后，联网时将你松手提交的录音经随记服务器发送给 DeepSeek 转写。请用离线模式记录涉及隐私的内容。", 13f, Palette.muted))
+                addView(label("DeepSeek 开放平台隐私政策", 13f, Palette.green).apply {
+                    minimumHeight = dp(48)
+                    gravity = Gravity.CENTER_VERTICAL
+                    asButton {
+                        val url = Uri.parse("https://cdn.deepseek.com/policies/zh-CN/deepseek-open-platform-privacy-policy.html")
+                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, url)) }
+                            .onFailure { centeredMessage("无法打开隐私政策") }
+                    }
+                })
+            })
+        }
         body.space(12)
         body.addView(button("离线模型", action = ::showOfflineModels))
         body.space(20)
@@ -1861,6 +1904,10 @@ class MainActivity : Activity() {
 
     private fun logout() {
         confirm("退出登录", "待同步账目会留在本机，重新登录同一账号后可继续同步。") {
+            if (holdVoice.active) {
+                holdVoice.cancel()
+                voiceWork = null
+            }
             perform({ repository.logout() }, success = { revoked ->
                 showSignedOut(if (revoked) "已退出登录" else "已退出本机。服务器会话暂未撤销。")
             })

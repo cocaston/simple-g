@@ -93,6 +93,46 @@ class VoiceDraftTest {
         assertEquals("insurance", VoiceDraftParser.parse("保险25.02", now, null, available + insurance).toEntry("entry")?.category)
     }
 
+    @Test fun classifiesSpokenHealthInsuranceUsingExistingCategories() {
+        val health = Category("health", "医疗健康", "expense", 1)
+        val other = Category("health-other", "医疗健康 / 其他", "expense", 1)
+        val insurance = Category("insurance", "医疗健康 / 保险", "expense", 1)
+        val criticalIllness = Category("critical", "医疗健康 / 重疾险", "expense", 1)
+        for (text in listOf("重疾险25.02", "重疾险25.02元", "重疾险二十五点零二")) {
+            val result = VoiceDraftParser.parse(text, now, null, categories + health)
+            assertEquals(text, 2502L, result.toEntry("entry")?.cents)
+            assertEquals(text, "重疾险", result.note)
+            assertEquals(text, "医疗健康 / 其他", result.fallbackCategory?.name)
+        }
+        assertEquals("health-other",
+            VoiceDraftParser.parse("重大疾病险25.02元", now, null, categories + other).toEntry("entry")?.category)
+        assertEquals("insurance",
+            VoiceDraftParser.parse("重疾险25.02元", now, null, categories + insurance).toEntry("entry")?.category)
+        assertEquals("critical",
+            VoiceDraftParser.parse("重疾险25.02元", now, null, categories + insurance + criticalIllness).toEntry("entry")?.category)
+        assertEquals("其他 / 其他", draft("重疾险25.02元").fallbackCategory?.name)
+        for (text in listOf("车险25.02元", "出门探险花了25.02元")) {
+            val result = VoiceDraftParser.parse(text, now, null, categories + health + insurance)
+            assertEquals(text, "其他 / 其他", result.fallbackCategory?.name)
+        }
+    }
+
+    @Test fun acceptsTheModelsHealthcarePurposeWhenTheUserMentionsHealthCoverage() = runBlocking {
+        val health = Category("health", "医疗健康", "expense", 1)
+        val available = categories + health
+        suspend fun classify(source: String, item: String): VoiceDraft {
+            val original = VoiceDraftParser.parse(source, now, null, available)
+            assertEquals("其他 / 其他", original.fallbackCategory?.name)
+            return original.withSemanticParent(available, inferPurpose = { "医疗" }, extractObject = { item })
+        }
+        assertEquals("医疗健康 / 其他", classify("防癌保障225元", "防癌保障").fallbackCategory?.name)
+        assertEquals("医疗健康 / 其他", classify("医疗险225元", "医疗险").fallbackCategory?.name)
+        assertEquals("医疗健康 / 其他", classify("续了住院补充保障225元", "保险").fallbackCategory?.name)
+        assertEquals("其他 / 其他", classify("车险225元", "保险").fallbackCategory?.name)
+        assertEquals("其他 / 其他", classify("宠物险225元", "保险").fallbackCategory?.name)
+        assertEquals("其他 / 其他", classify("宠物医疗险225元", "保险").fallbackCategory?.name)
+    }
+
     @Test fun fillsTheOtherSubcategoryWhenTheParentIsKnown() {
         val meals = draft("餐饮28.5元")
         assertEquals("餐饮", meals.parent)

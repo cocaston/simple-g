@@ -90,3 +90,12 @@ scripts/build-openapi.mjs 可重新生成规范并同步小程序 SDK 副本。
 
 使用 Nginx 时，为 HTTPS 上传路径 /api/v1/admin/android-releases/upload（带实际站点部署前缀）设置适合 APK 大小的 client_max_body_size 和上传超时，最大上限可设为 513m。可对该路径设置 proxy_request_buffering off 和 proxy_http_version 1.1，将请求直接流式传给 Node；慢速上传时相应调高服务端 HTTP_REQUEST_TIMEOUT_MS 和代理的超时。保持该路径走现有 API 鉴权，避免记录或转发请求正文。线上只配置更新公钥，打包机保管签名密钥和口令。
 
+八、Android 在线语音识别
+把 DeepSeek API 密钥配置为服务端环境变量 DEEPSEEK_API_KEY，也可写入部署用的私有 .env。Docker Compose 部署更新后执行 docker compose up -d --build。留空时禁用在线转写。API 密钥由服务端使用，不应加入 APK、日志或 Git。
+
+已登录的 Android App 使用 POST /api/v1/speech/transcribe 上传 16 kHz、单声道、16 位 PCM WAV。单次最多 60 秒。随记服务端在内存中处理录音并转发给 DeepSeek，仅向 App 返回转写文字。随记服务端不保存原始录音，也不记录语音请求正文。
+
+若使用 Nginx，为该路径（含站点部署前缀）设置至少 2 MiB 的请求体上限，并设置 proxy_request_buffering off 和 proxy_http_version 1.1，避免代理把录音写入临时文件。
+
+DeepSeek 接口格式及计费见 https://api-docs.deepseek.com/zh-cn/guides/asr/ 。
+

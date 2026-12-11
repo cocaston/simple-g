@@ -92,6 +92,9 @@ internal class LedgerRepository private constructor(private val context: Context
         api.openUpdate(update.versionCode, user)
     }
 
+    fun transcribeVoice(samples: ShortArray, user: String, mayUpload: () -> Boolean): String? =
+        api.transcribeVoice(OfflineSpeech.wav(samples), user, mayUpload)
+
     fun changePassword(current: String, replacement: String) = synchronized(accountGate) {
         try {
             api.changePassword(current, replacement)

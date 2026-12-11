@@ -14,6 +14,8 @@ import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineZipformer2CtcModelConfig
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
@@ -93,5 +95,24 @@ internal object OfflineSpeech {
         } finally {
             stream.release()
         }
+    }
+
+    fun wav(samples: ShortArray): ByteArray {
+        val size = samples.size * Short.SIZE_BYTES
+        return ByteBuffer.allocate(44 + size).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray())
+            putInt(36 + size)
+            put("WAVEfmt ".toByteArray())
+            putInt(16)
+            putShort(1)
+            putShort(1)
+            putInt(SAMPLE_RATE)
+            putInt(SAMPLE_RATE * Short.SIZE_BYTES)
+            putShort(2)
+            putShort(16)
+            put("data".toByteArray())
+            putInt(size)
+            asShortBuffer().put(samples)
+        }.array()
     }
 }

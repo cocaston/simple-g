@@ -125,6 +125,16 @@ internal class LedgerApi(private val vault: Vault, server: String = BuildConfig.
         }
     }
 
+    @Synchronized fun transcribeVoice(wav: ByteArray, user: String, mayUpload: () -> Boolean): String? {
+        if (!mayUpload()) return null
+        val previous = session ?: throw LoginRequired("请先登录")
+        if (previous.userId != user) throw LoginRequired("会话账号已变化，请重新登录")
+        // Refresh before sending the recording so failed authentication never replays an upload.
+        val current = if (previous.expiresAt <= System.currentTimeMillis() + 15_000) refresh(previous) else previous
+        if (!mayUpload()) return null
+        return raw("POST", "/speech/transcribe", current = current, audio = wav).getString("text")
+    }
+
     private fun <T> authenticated(expectedUser: String?, request: (Session) -> T): T {
         val previous = session ?: throw LoginRequired("请先登录")
         if (expectedUser != null && previous.userId != expectedUser) throw LoginRequired("会话账号已变化，请重新登录")
@@ -159,14 +169,15 @@ internal class LedgerApi(private val vault: Vault, server: String = BuildConfig.
     private fun raw(
         method: String, path: String, body: JSONObject? = null,
         current: Session? = null, key: String? = null, expected: String? = current?.userId,
+        audio: ByteArray? = null,
     ): JSONObject {
         val connection = open(path, method, current, key, expected)
         try {
             connection.setRequestProperty("Accept", "application/json")
-            if (body != null) {
-                val bytes = body.toString().toByteArray(Charsets.UTF_8)
+            val bytes = audio ?: body?.toString()?.toByteArray(Charsets.UTF_8)
+            if (bytes != null) {
                 connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.setRequestProperty("Content-Type", if (audio == null) "application/json; charset=utf-8" else "audio/wav")
                 connection.setFixedLengthStreamingMode(bytes.size)
                 connection.outputStream.use { it.write(bytes) }
             }

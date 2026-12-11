@@ -2,10 +2,12 @@ import {MAX_BACKUP_BYTES} from './dist/core.mjs';
 import {digest} from './auth.mjs';import {authService} from './api-auth.mjs';import {problem,applyOperations,createTransaction,listTransactions,categories,getEntity,snapshot,syncChanges,statistics,restoreBackup,exportBackup,ledgerUsage,checkLedgerCapacity} from './ledger.mjs';
 import {accountAdmin} from './account-admin.mjs';
 import {appUpdates} from './app-updates.mjs';
+import {speechTranscriber} from './speech.mjs';
  async function body(req,max=10*1024*1024){if(!/^application\/json(?:;|$)/i.test(req.headers['content-type']||''))throw problem('JSON_REQUIRED','请使用 application/json',415);if(Number(req.headers['content-length'])>max)throw problem('PAYLOAD_TOO_LARGE','请求超过大小限制',413);let size=0,chunks=[];for await(const c of req){size+=c.length;if(size>max)throw problem('PAYLOAD_TOO_LARGE','请求超过大小限制',413);chunks.push(c);}let value;try{value=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{throw problem('INVALID_JSON','JSON 格式不正确');}if(!value||typeof value!=='object'||Array.isArray(value))throw problem('INVALID_JSON','请求内容须为对象');return value;}
 export function apiV1(options){const {db,now}=options,auth=authService(options);
  const admin=accountAdmin(db,auth);
  const updates=appUpdates(db,auth,options.updates);
+ const transcribe=speechTranscriber(options.speech,auth);
  function send(res,status,data,max){if(res.destroyed)return;const encoded=JSON.stringify(data);if(max&&Buffer.byteLength(encoded)>max)throw problem('LEDGER_CAPACITY','账本超过 JSON 备份容量，请减少活动记录或使用整库 SQLite 备份',413);res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'});res.end(encoded);}
  function write(req,res,s,b,status,work){const key=req.headers['idempotency-key'];if(typeof key!=='string'||!/^[A-Za-z0-9_.:-]{8,100}$/.test(key))throw problem('IDEMPOTENCY_REQUIRED','请提供 8–100 位 Idempotency-Key');const hash=digest(req.method+' '+req.url+' '+JSON.stringify(b));db.exec('BEGIN IMMEDIATE');try{auth.assertSession(s);const previous=db.prepare('SELECT * FROM idempotency_v1 WHERE user_id=? AND key=?').get(s.user_id,key);if(previous){if(previous.request_hash!==hash)throw problem('IDEMPOTENCY_CONFLICT','此幂等键已用于不同请求',409);db.exec('COMMIT');res.setHeader('Idempotency-Replayed','true');return send(res,previous.status,JSON.parse(previous.response));}const usage=ledgerUsage(db,s.user_id);const result=work();checkLedgerCapacity(db,s.user_id,usage);db.prepare('INSERT INTO idempotency_v1 VALUES(?,?,?,?,?,?)').run(s.user_id,key,hash,JSON.stringify(result),status,now());db.exec('COMMIT');return send(res,status,result);}catch(e){if(db.isTransaction)db.exec('ROLLBACK');throw e;}}
  return async function handle(req,res,url){const p=url.pathname.slice('/api/v1'.length),method=req.method;
@@ -15,6 +17,7 @@ export function apiV1(options){const {db,now}=options,auth=authService(options);
  const s=auth.authenticate(req,!['GET','HEAD'].includes(method)),user=s.user_id;res.setHeader('X-Suiji-User',user);
  if(p==='/auth/me'&&method==='GET')return send(res,200,auth.info(s));
  if(p==='/auth/logout'&&method==='POST'){const b=await body(req,1024);return send(res,200,auth.logout(req,res,s,b.allSessions===true));}
+ if(p==='/speech/transcribe'&&method==='POST')return send(res,200,await transcribe(req,res,s));
  if(p==='/app-updates/android'&&method==='GET')return send(res,200,updates.check(s,url.searchParams));
  const apkMatch=p.match(/^\/app-updates\/android\/([1-9]\d{0,9})\/apk$/);
  if(apkMatch&&method==='GET')return updates.download(res,s,Number(apkMatch[1]));

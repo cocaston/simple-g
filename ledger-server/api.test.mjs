@@ -8,6 +8,80 @@ async function fixture(t, options={}){const root=path.resolve(process.env.TEST_W
  async function login(username='alice',mode='token'){const r=await request('POST','/api/v1/auth/login',{username,password,mode,device:'test'},mode==='cookie'?{Origin:'http://localhost'}:{});assert.equal(r.status,200,JSON.stringify(r.data));return r;}
  const auth=r=>({Authorization:'Bearer '+r.data.accessToken});const write=(r,key=randomUUID())=>({...auth(r),'Idempotency-Key':key});return{db,request,login,auth,write,advance:n=>clock+=n,dir,port};}
 const transaction=(extra={})=>({id:randomUUID(),date:'2026-11-30',kind:'expense',cents:1250,category:'food',note:'午饭',...extra});
+test('online speech authenticates and sends just one validated wave file to DeepSeek',async t=>{
+ const route='/api/v1/speech/transcribe';
+ const wav=Buffer.from('524946462800000057415645666d74201000000001000100803e0000007d00000200100064617461040000000080ff7f','hex');
+ let calls=0,fail=false;
+ const request=async (url,options)=>{
+  calls++;
+  assert.equal(url,'https://api.deepseek.com/v1/tools/asr');
+  assert.equal(options.method,'POST');
+  assert.deepEqual(options.headers,{Authorization:'Bearer test-server-key'});
+  assert.equal(options.redirect,'error');
+  assert.deepEqual([...options.body.keys()],['file']);
+  const file=options.body.get('file');
+  assert.equal(file.name,'speech.wav');
+  assert.equal(file.type,'audio/wav');
+  assert.deepEqual(Buffer.from(await file.arrayBuffer()),wav);
+  return fail?Response.json({error:'private provider error'}, {status:503}):
+   Response.json({request_id:'provider-id',text:' 午饭二十五元 ',duration_ms:1});
+ };
+ const f=await fixture(t,{accessMs:120_000,refreshMs:180_000,speech:{apiKey:'test-server-key',request}});
+ const auth=f.auth(await f.login());
+ const headers={...auth,'Content-Type':'audio/wav'};
+ assert.equal((await f.request('POST',route,wav,{'Content-Type':'audio/wav'})).status,401);
+ assert.equal((await f.request('POST',route,wav,{...headers,'X-Suiji-User':'bob'})).status,409);
+ assert.equal((await f.request('POST',route,wav,auth)).status,415);
+ assert.equal((await f.request('POST',route,Buffer.from('bad wav'),headers)).status,400);
+ assert.equal((await f.request('POST',route,Buffer.alloc(1_920_045),headers)).status,413);
+ assert.equal(calls,0);
+ const result=await f.request('POST',route,wav,headers);
+ assert.deepEqual(result.data,{text:'午饭二十五元'});
+ assert.equal(result.headers['cache-control'],'no-store');
+ assert.equal(calls,1);
+ fail=true;
+ const failure=await f.request('POST',route,wav,headers);
+ assert.equal(failure.status,502);
+ assert.equal(failure.data.error.code,'SPEECH_UNAVAILABLE');
+ assert.ok(!JSON.stringify(failure.data).includes('private provider error'));
+ assert.equal(calls,2);
+ f.db.prepare('UPDATE rate_limits SET attempts=60 WHERE key=?').run('speech:alice');
+ assert.equal((await f.request('POST',route,wav,headers)).status,429);
+ assert.equal(calls,2);
+
+ const previous=f.db.prepare('SELECT last_seen FROM api_sessions WHERE user_id=?').get('alice').last_seen;
+ f.advance(61_000);
+ const upload=http.request({host:'127.0.0.1',port:f.port,path:route,method:'POST',
+  headers:{Host:'localhost',...headers,'Content-Length':wav.length}});
+ const status=new Promise(resolve=>{
+  upload.on('response',incoming=>{
+   incoming.resume();
+   resolve(incoming.statusCode);
+  });
+  upload.on('error',()=>resolve(0));
+ });
+ try {
+  upload.write(wav.subarray(0,44));
+  const authenticated=()=>f.db.prepare('SELECT last_seen FROM api_sessions WHERE user_id=?').get('alice').last_seen>previous;
+  for(let tries=0;tries<100&&!authenticated();tries++) await new Promise(resolve=>setTimeout(resolve,10));
+  assert.ok(authenticated(),'请求已通过首次鉴权，尚未上传完整录音');
+  f.db.prepare('UPDATE api_sessions SET revoked=1 WHERE user_id=?').run('alice');
+  upload.end(wav.subarray(44));
+  assert.equal(await status,401);
+  assert.equal(calls,2);
+ } finally {
+  upload.destroy();
+ }
+});
+
+test('online speech stays disabled when the server key is absent',async t=>{
+ const f=await fixture(t,{speech:{apiKey:'',request:()=>assert.fail('provider called without a key')}});
+ const auth=f.auth(await f.login());
+ const result=await f.request('POST','/api/v1/speech/transcribe',Buffer.from('example'),{...auth,'Content-Type':'audio/wav'});
+ assert.equal(result.status,503);
+ assert.equal(result.data.error.code,'SPEECH_DISABLED');
+});
+
 test('Android releases are signed and restricted to the configured accounts',async t=>{
  const root=path.resolve(process.env.TEST_WORK_DIR||'work');
  fs.mkdirSync(root,{recursive:true});

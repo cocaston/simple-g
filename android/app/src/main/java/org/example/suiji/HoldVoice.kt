@@ -4,14 +4,18 @@ import android.app.Activity
 import android.view.View
 import android.widget.FrameLayout
 import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import java.io.IOException
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
+
+internal class OnlineSpeechUnavailable : IOException()
 
 internal class HoldVoice(
     private val activity: Activity,
     private val host: FrameLayout,
     private val worker: Executor,
     private val openRecognizer: () -> OnlineRecognizer,
+    private val offlineAvailable: () -> Boolean,
     private val onReleased: () -> Unit,
     private val onComplete: (Result<String>) -> Unit,
 ) {
@@ -29,7 +33,7 @@ internal class HoldVoice(
 
     private fun model() = model ?: openRecognizer().also { model = it }
 
-    fun begin(anchor: View): Boolean {
+    fun begin(anchor: View, online: ((ShortArray, () -> Boolean) -> String?)?): Boolean {
         if (active) return false
         val indicator = VoiceIndicator(host)
         val current = Capture(indicator, anchor)
@@ -50,7 +54,15 @@ internal class HoldVoice(
                         if (capture === current && current.listening.get()) indicator.level(level)
                     } },
                 )
-                if (audio.isEmpty() || current.cancelled.get()) "" else OfflineSpeech.transcribe(model(), audio)
+                if (audio.isEmpty() || current.cancelled.get()) return@runCatching ""
+                val text = try { online?.invoke(audio) { !current.cancelled.get() } } catch (_: Exception) { null }
+                when {
+                    current.cancelled.get() -> ""
+                    !text.isNullOrBlank() -> text
+                    offlineAvailable() -> OfflineSpeech.transcribe(model(), audio)
+                    text != null -> ""
+                    else -> throw OnlineSpeechUnavailable()
+                }
             }
             activity.runOnUiThread {
                 if (capture !== current) return@runOnUiThread

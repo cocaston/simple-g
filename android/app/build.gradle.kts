@@ -170,8 +170,8 @@ android {
         minSdk = 26
         targetSdk = 35
         ndk { abiFilters.add("arm64-v8a") }
-        versionCode = providers.gradleProperty("suijiVersionCode").orElse("19").get().toInt().also { require(it in 1..2_100_000_000) }
-        versionName = providers.gradleProperty("suijiVersionName").orElse("1.9.7").get()
+        versionCode = providers.gradleProperty("suijiVersionCode").orElse("20").get().toInt().also { require(it in 1..2_100_000_000) }
+        versionName = providers.gradleProperty("suijiVersionName").orElse("1.9.8").get()
         buildConfigField("String", "SERVER_URL", "\""+apiUri.toASCIIString().trimEnd('/')+"\"")
         buildConfigField("String", "LEDGER_MODEL_URL", "\""+ledgerModelUri.toASCIIString()+"\"")
         buildConfigField("String", "SPEECH_ONNX_URL", "\""+speechOnnxUri.toASCIIString()+"\"")
